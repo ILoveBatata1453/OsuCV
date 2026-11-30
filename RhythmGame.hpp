@@ -7,6 +7,12 @@
 #include <stdexcept>
 #include <iostream>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+
 #include "Target.hpp"
 #include "RedTracker.hpp"
 
@@ -27,23 +33,57 @@ private:
     bool pulseActive_;
     bool pulseAlreadyHit_;
     int score_;
+    bool popSoundReady_;
 
     const double beatInterval_ = 1.35;
     const double hitWindowRatio_ = 0.32;
 
-    static void onMouseCallback(int event, int x, int y, int flags, void* userdata) {
-        if (event != EVENT_LBUTTONDOWN) return;
-        auto* self = static_cast<RhythmGame*>(userdata);
-        self->handleClick();
+    static string executableDir() {
+        char buffer[MAX_PATH];
+        DWORD len = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
+        string full(buffer, len);
+        size_t slash = full.find_last_of("\\/");
+        return slash == string::npos ? "." : full.substr(0, slash);
     }
 
-    void handleClick() {
+    void openPopSound() {
+        const string candidates[] = {
+            executableDir() + "\\bolha.mp3",
+            "bolha.mp3",
+            "C:\\Users\\mariz\\Downloads\\som bolha estouro.mp3"
+        };
+
+        for (const string& path : candidates) {
+            string command = "open \"" + path + "\" type mpegvideo alias pop";
+            if (mciSendStringA(command.c_str(), nullptr, 0, nullptr) == 0) {
+                popSoundReady_ = true;
+                return;
+            }
+        }
+
+        cerr << "Nao foi possivel abrir o som da bolha." << endl;
+    }
+
+    void playPopSound() const {
+        if (!popSoundReady_) return;
+        mciSendStringA("seek pop to start", nullptr, 0, nullptr);
+        mciSendStringA("play pop", nullptr, 0, nullptr);
+    }
+
+    void closePopSound() {
+        if (!popSoundReady_) return;
+        mciSendStringA("close pop", nullptr, 0, nullptr);
+        popSoundReady_ = false;
+    }
+
+    void tryHit() {
         if (tracker_.isDetected() && pulseActive_ && !pulseAlreadyHit_) {
             Target& currentTarget = targets_[activeTargetIndex_];
 
             if (currentTarget.contains(tracker_.getPosition())) {
                 score_++;
                 pulseAlreadyHit_ = true;
+                playPopSound();
                 cout << "Acerto no alvo " << (activeTargetIndex_ + 1)
                           << "! Pontuacao: " << score_ << endl;
             }
@@ -70,7 +110,8 @@ public:
           activeTargetIndex_(0),
           pulseActive_(false),
           pulseAlreadyHit_(false),
-          score_(0) {
+          score_(0),
+          popSoundReady_(false) {
         if (!cap_.isOpened()) {
             throw runtime_error("Falha ao inicializar a webcam no indice " + to_string(cameraIndex) + ".");
         }
@@ -90,7 +131,6 @@ public:
         frameHeight_ = firstFrame.rows;
         cout << "Resolucao ativa: " << frameWidth_ << "x" << frameHeight_ << endl;
 
-        // Exibe o primeiro frame para garantir a criacao do handler da janela Qt antes do callback
         imshow(windowName_, firstFrame);
         waitKey(1);
 
@@ -102,17 +142,17 @@ public:
             target.reposition(frameWidth_, frameHeight_, targets_);
         }
 
-        setMouseCallback(windowName_, &RhythmGame::onMouseCallback, this);
+        openPopSound();
     }
 
     ~RhythmGame() {
+        closePopSound();
         if (cap_.isOpened()) {
             cap_.release();
         }
         destroyAllWindows();
     }
 
-    // Impede copia para evitar problemas com o ponteiro 'this' registrado no callback do OpenCV
     RhythmGame(const RhythmGame&) = delete;
     RhythmGame& operator=(const RhythmGame&) = delete;
 
@@ -150,6 +190,7 @@ public:
             }
 
             pulseActive_ = (beatFraction >= (1.0 - hitWindowRatio_));
+            tryHit();
 
             // 3. Renderizacao da linha guia e dos alvos
             int nextIndex = (activeTargetIndex_ + 1) % static_cast<int>(targets_.size());
