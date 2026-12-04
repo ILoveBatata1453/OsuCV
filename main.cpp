@@ -1,17 +1,13 @@
-#include <opencv2/opencv.hpp>
 #include <iostream>
 #include <exception>
 #include "RhythmGame.hpp"
-
-using namespace cv;
-using namespace std;
 
 int main() {
     try {
         RhythmGame game(0, 1280, 720, 4);
         game.run();
-    } catch (const exception& e) {
-        cerr << "[Erro Fatal] " << e.what() << endl;
+    } catch (const std::exception& e) {
+        std::cerr << "[Erro Fatal] " << e.what() << std::endl;
         return -1;
     }
 

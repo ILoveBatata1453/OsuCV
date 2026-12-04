@@ -5,44 +5,46 @@
 #include <opencv2/geometry/2d.hpp>
 #endif
 
-using namespace cv;
-
 class RedTracker {
 private:
-    Point position_;
+    cv::Point position_;
     bool detected_;
     double minArea_;
-    Mat hsv_, mask1_, mask2_, mask_;
+    cv::Mat hsv_, mask1_, mask2_, mask_;
 
 public:
     explicit RedTracker(double minArea = 600.0)
         : position_(-1, -1), detected_(false), minArea_(minArea) {}
 
-    void update(const Mat& bgrFrame) {
-        cvtColor(bgrFrame, hsv_, COLOR_BGR2HSV);
+    void update(const cv::Mat& bgrFrame) {
+        cv::cvtColor(bgrFrame, hsv_, cv::COLOR_BGR2HSV);
 
-        inRange(hsv_, Scalar(0, 120, 70), Scalar(10, 255, 255), mask1_);
-        inRange(hsv_, Scalar(170, 120, 70), Scalar(180, 255, 255), mask2_);
-        mask_ = mask1_ | mask2_;
+        cv::inRange(hsv_, cv::Scalar(0, 120, 70), cv::Scalar(10, 255, 255), mask1_);
+        cv::inRange(hsv_, cv::Scalar(170, 120, 70), cv::Scalar(180, 255, 255), mask2_);
+        cv::bitwise_or(mask1_, mask2_, mask_);
 
-        erode(mask_, mask_, Mat(), Point(-1, -1), 2);
-        dilate(mask_, mask_, Mat(), Point(-1, -1), 2);
+        cv::erode(mask_, mask_, cv::Mat(), cv::Point(-1, -1), 2);
+        cv::dilate(mask_, mask_, cv::Mat(), cv::Point(-1, -1), 2);
 
-        Moments m = moments(mask_, true);
+        cv::Moments m = cv::moments(mask_, true);
         if (m.m00 > minArea_) {
-            position_ = Point(static_cast<int>(m.m10 / m.m00), static_cast<int>(m.m01 / m.m00));
+            position_ = cv::Point(
+                static_cast<int>(m.m10 / m.m00),
+                static_cast<int>(m.m01 / m.m00)
+            );
             detected_ = true;
         } else {
             detected_ = false;
         }
     }
 
-    void draw(Mat& frame) const {
+    void draw(cv::Mat& frame) const {
         if (detected_) {
-            circle(frame, position_, 10, Scalar(255, 0, 0), -1, LINE_AA);
+            cv::circle(frame, position_, 10, cv::Scalar(255, 0, 0), -1, cv::LINE_AA);
+            cv::circle(frame, position_, 10, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
         }
     }
 
     bool isDetected() const { return detected_; }
-    Point getPosition() const { return position_; }
+    cv::Point getPosition() const { return position_; }
 };
