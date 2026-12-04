@@ -11,14 +11,17 @@ private:
     int id_;
     cv::Point center_;
     int radius_;
+    bool visible_;
 
 public:
     Target(int id, int radius = 52)
-        : id_(id), center_(0, 0), radius_(radius) {}
+        : id_(id), center_(0, 0), radius_(radius), visible_(true) {}
 
     int getId() const { return id_; }
     cv::Point getCenter() const { return center_; }
     int getRadius() const { return radius_; }
+    bool isVisible() const { return visible_; }
+    void setVisible(bool visible) { visible_ = visible; }
 
     bool contains(const cv::Point& pt) const {
         return cv::norm(pt - center_) <= radius_;
@@ -37,7 +40,7 @@ public:
             bool overlap = false;
 
             for (const auto& other : allTargets) {
-                if (other.getId() == id_) continue;
+                if (other.getId() == id_ || !other.isVisible()) continue;
                 if (cv::norm(candidate - other.getCenter()) < radius_ * 2.8) {
                     overlap = true;
                     break;
@@ -53,6 +56,8 @@ public:
     }
 
     void draw(cv::Mat& frame, bool isCurrent, bool pulseActive, double beatFraction) const {
+        if (!visible_) return;
+
         const cv::Scalar darkInk(20, 20, 25);
         const cv::Scalar darkRing(35, 35, 45);
 
