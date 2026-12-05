@@ -17,11 +17,30 @@ public:
     SoundManager(SoundManager&&) = default;
     SoundManager& operator=(SoundManager&&) = default;
 
+    // Inicializa o engine de audio e carrega som de acerto (bolha.mp3) + musica de fundo.
     bool init(const std::string& popFile = "bolha.mp3", const std::string& bgmFile = "background.mp3");
     void shutdown();
+
+    // Efeitos sonoros
     void playPop();
-    void playBackground();
-    void stopBackground();
+
+    // Controle dinamico de musica
+    // Carrega uma nova musica, descarregando a anterior com ma_sound_uninit (sem vazar recursos).
+    // loop = true tocacao em loop infinito; loop = false tocacao unica.
+    bool loadMusic(const std::string& path, bool loop);
+
+    void playMusic();      // inicia/retorna a tocacao (respeita cursor atual se pausado)
+    void pauseMusic();     // pausa preservando a posicao do cursor
+    void resumeMusic();    // retoma a partir do cursor atual
+    void stopMusic();      // para e retorna o cursor ao inicio (seek 0)
+
+    double getMusicTimeMs() const;  // posicao atual da musica em milissegundos
+    bool isMusicFinished() const;   // true se a musica chegou ao fim (nao-looping)
+
+    // Toggle de mudo/musica (tecla M) - nao quebra sincronia.
     void toggleBackground();
     bool isBackgroundPlaying() const;
+
+    // Ajusta volume da musica (0.0 a 1.0).
+    void setMusicVolume(float volume);
 };

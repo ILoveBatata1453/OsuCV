@@ -1,5 +1,6 @@
 #include <iostream>
 #include <exception>
+#include <cstdlib>
 #include "RhythmGame.hpp"
 
 int main() {
@@ -8,8 +9,11 @@ int main() {
         game.run();
     } catch (const std::exception& e) {
         std::cerr << "[Erro Fatal] " << e.what() << std::endl;
-        return -1;
+        return EXIT_FAILURE;
+    } catch (...) {
+        std::cerr << "[Erro Fatal] Excecao desconhecida." << std::endl;
+        return EXIT_FAILURE;
     }
 
-    return 0;
+    return EXIT_SUCCESS;
 }
