@@ -4,6 +4,7 @@
 #include <iostream>
 #include <filesystem>
 #include <algorithm>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -66,29 +67,43 @@ struct SoundManager::Impl {
 };
 
 static fs::path findAudioFile(const std::string& filename) {
-    fs::path name(filename);
-    if (fs::exists(name)) {
-        return fs::absolute(name);
+    std::error_code ec;
+    fs::path name = fs::u8path(filename);
+    if (fs::exists(name, ec) && !ec) {
+        fs::path abs = fs::absolute(name, ec);
+        return ec ? name : abs;
     }
 
-    fs::path current = fs::current_path();
-    fs::path candidate = current / name;
-    if (fs::exists(candidate)) {
-        return candidate;
-    }
+    fs::path current = fs::current_path(ec);
+    if (!ec) {
+        fs::path candidate = current / name;
+        if (fs::exists(candidate, ec) && !ec) {
+            return candidate;
+        }
 
-    fs::path parentCandidate = current.parent_path() / name;
-    if (fs::exists(parentCandidate)) {
-        return parentCandidate;
+        fs::path parentCandidate = current.parent_path() / name;
+        if (fs::exists(parentCandidate, ec) && !ec) {
+            return parentCandidate;
+        }
     }
 
     return name;
+}
+
+static ma_result initSoundFromPath(ma_engine* engine, const fs::path& path,
+                                   ma_uint32 flags, ma_sound* sound) {
+#ifdef _WIN32
+    return ma_sound_init_from_file_w(engine, path.c_str(), flags, nullptr, nullptr, sound);
+#else
+    return ma_sound_init_from_file(engine, path.string().c_str(), flags, nullptr, nullptr, sound);
+#endif
 }
 
 SoundManager::SoundManager() : impl_(std::make_unique<Impl>()) {}
 SoundManager::~SoundManager() = default;
 
 bool SoundManager::init(const std::string& popFile, const std::string& bgmFile) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
     auto& impl = *impl_;
     impl.shutdown();
 
@@ -99,12 +114,10 @@ bool SoundManager::init(const std::string& popFile, const std::string& bgmFile) 
     impl.engineInitialized = true;
 
     fs::path popPath = findAudioFile(popFile);
-    ma_result popResult = ma_sound_init_from_file(
+    ma_result popResult = initSoundFromPath(
         &impl.engine,
-        popPath.string().c_str(),
+        popPath,
         MA_SOUND_FLAG_DECODE,
-        nullptr,
-        nullptr,
         &impl.popSounds[0]
     );
 
@@ -126,13 +139,7 @@ bool SoundManager::init(const std::string& popFile, const std::string& bgmFile) 
 
     // Carrega musica de fundo inicial (opcional)
     fs::path bgmPath = findAudioFile(bgmFile);
-    if (ma_sound_init_from_file(
-            &impl.engine,
-            bgmPath.string().c_str(),
-            MA_SOUND_FLAG_STREAM,
-            nullptr,
-            nullptr,
-            &impl.music) == MA_SUCCESS) {
+    if (initSoundFromPath(&impl.engine, bgmPath, MA_SOUND_FLAG_STREAM, &impl.music) == MA_SUCCESS) {
         ma_sound_set_looping(&impl.music, MA_TRUE);
         impl.musicLoaded = true;
         impl.musicLoop = true;
@@ -148,10 +155,12 @@ bool SoundManager::init(const std::string& popFile, const std::string& bgmFile) 
 }
 
 void SoundManager::shutdown() {
+    if (!impl_) return;
     impl_->shutdown();
 }
 
 void SoundManager::playPop() {
+    if (!impl_) return;
     auto& impl = *impl_;
     if (impl.popLoadedCount == 0) return;
 
@@ -164,6 +173,7 @@ void SoundManager::playPop() {
 // ----- Controle dinamico de musica -----
 
 bool SoundManager::loadMusic(const std::string& path, bool loop) {
+    if (!impl_) return false;
     auto& impl = *impl_;
     if (!impl.engineInitialized) {
         std::cerr << "Engine de audio nao inicializado ao carregar: " << path << std::endl;
@@ -174,13 +184,7 @@ bool SoundManager::loadMusic(const std::string& path, bool loop) {
     impl.unloadMusic();
 
     fs::path musicPath = findAudioFile(path);
-    if (ma_sound_init_from_file(
-            &impl.engine,
-            musicPath.string().c_str(),
-            MA_SOUND_FLAG_STREAM,
-            nullptr,
-            nullptr,
-            &impl.music) == MA_SUCCESS) {
+    if (initSoundFromPath(&impl.engine, musicPath, MA_SOUND_FLAG_STREAM, &impl.music) == MA_SUCCESS) {
         ma_sound_set_looping(&impl.music, loop ? MA_TRUE : MA_FALSE);
         impl.musicLoaded = true;
         impl.musicLoop = loop;
@@ -197,6 +201,7 @@ bool SoundManager::loadMusic(const std::string& path, bool loop) {
 }
 
 void SoundManager::playMusic() {
+    if (!impl_) return;
     auto& impl = *impl_;
     if (!impl.musicLoaded) return;
 
@@ -206,13 +211,14 @@ void SoundManager::playMusic() {
         impl.musicPlaying = false;
     }
 
-    if (impl.musicPlaying) return;
+    if (impl.musicPlaying && ma_sound_is_playing(&impl.music) == MA_TRUE) return;
     impl.applyMusicVolume();
     ma_sound_start(&impl.music);
     impl.musicPlaying = true;
 }
 
 void SoundManager::pauseMusic() {
+    if (!impl_) return;
     auto& impl = *impl_;
     if (!impl.musicLoaded || !impl.musicPlaying) return;
     ma_sound_stop(&impl.music);  // pausa preservando o cursor
@@ -220,6 +226,7 @@ void SoundManager::pauseMusic() {
 }
 
 void SoundManager::resumeMusic() {
+    if (!impl_) return;
     auto& impl = *impl_;
     if (!impl.musicLoaded || impl.musicPlaying) return;
     if (!impl.musicLoop && ma_sound_at_end(&impl.music)) return;
@@ -229,6 +236,7 @@ void SoundManager::resumeMusic() {
 }
 
 void SoundManager::stopMusic() {
+    if (!impl_) return;
     auto& impl = *impl_;
     if (!impl.musicLoaded) return;
     ma_sound_stop(&impl.music);
@@ -237,6 +245,7 @@ void SoundManager::stopMusic() {
 }
 
 double SoundManager::getMusicTimeMs() const {
+    if (!impl_) return 0.0;
     auto& impl = *impl_;
     if (!impl.musicLoaded) return 0.0;
     float seconds = 0.0f;
@@ -245,12 +254,14 @@ double SoundManager::getMusicTimeMs() const {
 }
 
 bool SoundManager::isMusicFinished() const {
+    if (!impl_) return false;
     auto& impl = *impl_;
     if (!impl.musicLoaded || impl.musicLoop) return false;
     return ma_sound_at_end(&impl.music) == MA_TRUE;
 }
 
 void SoundManager::toggleBackground() {
+    if (!impl_) return;
     auto& impl = *impl_;
     // Alterna mudo por volume para nao pausar o relogio nem quebrar sincronia.
     impl.musicMuted = !impl.musicMuted;
@@ -258,10 +269,15 @@ void SoundManager::toggleBackground() {
 }
 
 bool SoundManager::isBackgroundPlaying() const {
-    return impl_->musicLoaded && impl_->musicPlaying && !impl_->musicMuted;
+    if (!impl_) return false;
+    auto& impl = *impl_;
+    return impl.musicLoaded &&
+           !impl.musicMuted &&
+           ma_sound_is_playing(&impl.music) == MA_TRUE;
 }
 
 void SoundManager::setMusicVolume(float volume) {
+    if (!impl_) return;
     auto& impl = *impl_;
     impl.musicVolume = std::clamp(volume, 0.0f, 1.0f);
     impl.applyMusicVolume();

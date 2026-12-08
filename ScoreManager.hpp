@@ -30,8 +30,13 @@ public:
         }
 
         std::string line;
+        bool firstLine = true;
         bool checkedHeader = false;
         while (std::getline(file, line)) {
+            if (firstLine) {
+                stripUtf8Bom(line);
+                firstLine = false;
+            }
             line = trim(line);
             if (line.empty() || line[0] == '#') continue;
 
@@ -46,22 +51,23 @@ public:
                 }
             }
 
-            std::stringstream ss(line);
-            std::string stageId, scoreStr, rank;
-            if (std::getline(ss, stageId, ',') &&
-                std::getline(ss, scoreStr, ',') &&
-                std::getline(ss, rank)) {
-                stageId = trim(stageId);
-                scoreStr = trim(scoreStr);
-                rank = trim(rank);
-                if (stageId.empty()) continue;
-                if (rank.empty()) rank = "D";
-                try {
-                    int score = std::max(0, std::stoi(scoreStr));
-                    scores_[stageId] = {score, rank};
-                } catch (...) {
-                    // linha invalida, ignora
-                }
+            // Divide pelas duas ultimas virgulas para suportar stage_id contendo virgula
+            size_t lastComma = line.rfind(',');
+            if (lastComma == std::string::npos || lastComma == 0) continue;
+            size_t prevComma = line.rfind(',', lastComma - 1);
+            if (prevComma == std::string::npos) continue;
+
+            std::string stageId = trim(line.substr(0, prevComma));
+            std::string scoreStr = trim(line.substr(prevComma + 1, lastComma - prevComma - 1));
+            std::string rank = trim(line.substr(lastComma + 1));
+
+            if (stageId.empty()) continue;
+            if (rank.empty()) rank = "D";
+            try {
+                int score = std::max(0, std::stoi(scoreStr));
+                scores_[stageId] = {score, rank};
+            } catch (...) {
+                // linha invalida, ignora
             }
         }
     }
@@ -78,12 +84,18 @@ public:
         return (it != scores_.end()) ? it->second.bestRank : "D";
     }
 
-    // Atualiza (em memoria) o recorde se o novo score for maior.
-    // Retorna true se houve atualizacao.
+    // Atualiza (em memoria) o recorde se o novo score for maior
+    // ou se empatar com rank superior. Retorna true se houve atualizacao.
     bool update(const std::string& stageId, int score, const std::string& rank) {
+        int clampedScore = std::max(0, score);
+        std::string safeRank = rank.empty() ? "D" : rank;
+
         auto it = scores_.find(stageId);
-        if (it == scores_.end() || score > it->second.bestScore) {
-            scores_[stageId] = {std::max(0, score), rank.empty() ? "D" : rank};
+        if (it == scores_.end() ||
+            clampedScore > it->second.bestScore ||
+            (clampedScore == it->second.bestScore &&
+             rankPriority(safeRank) > rankPriority(it->second.bestRank))) {
+            scores_[stageId] = {clampedScore, safeRank};
             return true;
         }
         return false;
@@ -104,6 +116,24 @@ public:
     }
 
 private:
+    static void stripUtf8Bom(std::string& s) {
+        if (s.size() >= 3 &&
+            static_cast<unsigned char>(s[0]) == 0xEF &&
+            static_cast<unsigned char>(s[1]) == 0xBB &&
+            static_cast<unsigned char>(s[2]) == 0xBF) {
+            s.erase(0, 3);
+        }
+    }
+
+    static int rankPriority(const std::string& rank) {
+        if (rank == "S") return 5;
+        if (rank == "A") return 4;
+        if (rank == "B") return 3;
+        if (rank == "C") return 2;
+        if (rank == "D") return 1;
+        return 0;
+    }
+
     static std::string trim(const std::string& s) {
         size_t a = s.find_first_not_of(" \t\r\n");
         if (a == std::string::npos) return "";

@@ -3,11 +3,13 @@
 #include <opencv2/opencv.hpp>
 #include <vector>
 #include <string>
+#include <array>
 #include <chrono>
 #include <stdexcept>
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
+#include <system_error>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -44,6 +46,7 @@ private:
     // ================= Maquina de estados =================
     enum class GameState {
         MAIN_MENU,
+        CALIBRATION,
         STAGE_SELECT,
         PLAYING,
         PAUSED,
@@ -65,6 +68,7 @@ private:
     static constexpr double kStageLateWindowMs = 150.0;
     static constexpr int kMissPenalty = 25;
     static constexpr int kStageSelectVisibleRows = 6;
+    static constexpr int kRecorderMaxDurationMs = 3000;
 
     // ================= Recursos =================
     cv::VideoCapture cap_;
@@ -91,6 +95,9 @@ private:
     std::vector<StageInfo> stages_;
     int stageSelectSelected_ = 0;
     bool stagePreviewPlaying_ = false;
+    std::string stageSelectNotice_;
+    std::chrono::steady_clock::time_point stageSelectNoticeTime_{};
+    bool stageSelectNoticeVisible_ = false;
 
     // Pausa
     struct PauseMenuItem { std::string text; };
@@ -113,6 +120,46 @@ private:
     cv::Point recorderFlashPos_{0, 0};
     std::chrono::steady_clock::time_point recorderFlashTime_{};
     bool recorderHasFlash_ = false;
+    std::string recorderNotice_;
+    std::chrono::steady_clock::time_point recorderNoticeTime_{};
+    bool recorderNoticeVisible_ = false;
+
+    // ================= UI de calibracao =================
+    struct CalSlider {
+        cv::Rect rect;
+        std::string label;
+        double minVal = 0.0;
+        double maxVal = 180.0;
+        double step = 1.0;
+        double value = 0.0;
+    };
+
+    struct CalibrationLayout {
+        int panelW = 320;
+        int panelX = 0;
+        int previewTop = 78;
+        int previewMaxH = 100;
+        int slidersTop = 208;
+        int sliderH = 16;
+        int sliderStep = 56;
+        int footerTop = 610;
+    };
+
+    struct CalibrationUI {
+        std::array<CalSlider, 5> sliders;
+        int selectedSlider = 0;
+        bool dragging = false;
+        int dragSlider = -1;
+        cv::Point flashPoint{0, 0};
+        bool flashActive = false;
+        std::chrono::steady_clock::time_point flashTime{};
+        std::string message;
+        std::chrono::steady_clock::time_point messageTime{};
+        bool messageVisible = false;
+    };
+
+    CalibrationUI cal_;
+    cv::Mat lastCleanFrame_;
 
     // ================= Jogo (tutorial e fase) =================
     std::vector<Target> targets_;
@@ -133,6 +180,9 @@ private:
 
     // Fase (beatmap)
     bool stageMusicStarted_ = false;
+    double lastStageTimeMs_ = 0.0;
+    bool stageEndGraceActive_ = false;
+    double stageEndGraceElapsedMs_ = 0.0;
 
     // Contagem regressiva
     std::chrono::steady_clock::time_point countdownStart_{};
@@ -154,6 +204,27 @@ private:
     }
     static bool isBackspaceKey(int key) {
         return key == 8 || key == 127 || key == 65288;
+    }
+    static bool isLeftKey(int key) {
+        return key == 2424832 || key == 65361 || key == 'A' || key == 'a';
+    }
+    static bool isRightKey(int key) {
+        return key == 2555904 || key == 65363 || key == 'D' || key == 'd';
+    }
+
+    static void stripUtf8Bom(std::string& s) {
+        if (s.size() >= 3 &&
+            static_cast<unsigned char>(s[0]) == 0xEF &&
+            static_cast<unsigned char>(s[1]) == 0xBB &&
+            static_cast<unsigned char>(s[2]) == 0xBF) {
+            s.erase(0, 3);
+        }
+    }
+
+    bool hasSelectedStage() const {
+        return !stages_.empty() &&
+               stageSelectSelected_ >= 0 &&
+               stageSelectSelected_ < static_cast<int>(stages_.size());
     }
 
     // ================= Conversao de coordenadas (1280x720 <-> resolucao ativa) =================
@@ -223,6 +294,20 @@ private:
                     cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
     }
 
+    void drawToast(cv::Mat& frame, const std::string& msg, int centerX, int y,
+                   const cv::Scalar& textColor) const {
+        int baseline = 0;
+        cv::Size ts = cv::getTextSize(msg, cv::FONT_HERSHEY_SIMPLEX, 0.6, 1, &baseline);
+        int mx = std::clamp(centerX - ts.width / 2, 16, std::max(16, frame.cols - ts.width - 16));
+        int my = std::clamp(y, ts.height + 10, frame.rows - 12);
+        cv::rectangle(frame, cv::Rect(mx - 10, my - ts.height - 6, ts.width + 20, ts.height + 12),
+                      cv::Scalar(20, 25, 35), -1, cv::LINE_AA);
+        cv::rectangle(frame, cv::Rect(mx - 10, my - ts.height - 6, ts.width + 20, ts.height + 12),
+                      textColor, 1, cv::LINE_AA);
+        cv::putText(frame, msg, cv::Point(mx, my),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.6, textColor, 1, cv::LINE_AA);
+    }
+
     void dimBackground(cv::Mat& frame, double factor) const {
         cv::Mat overlay = cv::Mat::zeros(frame.size(), frame.type());
         cv::addWeighted(frame, 1.0 - factor, overlay, factor, 0, frame);
@@ -275,7 +360,12 @@ private:
         std::ifstream file(path);
         if (!file.is_open()) return;
         std::string line;
+        bool firstLine = true;
         while (std::getline(file, line)) {
+            if (firstLine) {
+                stripUtf8Bom(line);
+                firstLine = false;
+            }
             line = trim(line);
             if (line.empty() || line[0] == '#') continue;
             size_t eq = line.find('=');
@@ -293,8 +383,13 @@ private:
         std::ifstream file(path);
         if (!file.is_open()) return;
         std::string line;
+        bool firstLine = true;
         bool headerSkipped = false;
         while (std::getline(file, line)) {
+            if (firstLine) {
+                stripUtf8Bom(line);
+                firstLine = false;
+            }
             line = trim(line);
             if (line.empty() || line[0] == '#') continue;
             if (!headerSkipped) {
@@ -326,33 +421,37 @@ private:
 
     void loadStages() {
         stages_.clear();
+        std::error_code ec;
         fs::path songsDir = "songs";
-        if (!fs::exists(songsDir) || !fs::is_directory(songsDir)) {
+        if (!fs::exists(songsDir, ec) || ec || !fs::is_directory(songsDir, ec) || ec) {
             stageSelectSelected_ = 0;
             return;
         }
         std::vector<fs::path> folders;
-        for (const auto& entry : fs::directory_iterator(songsDir)) {
-            if (entry.is_directory()) folders.push_back(entry.path());
+        for (const auto& entry : fs::directory_iterator(songsDir, ec)) {
+            if (ec) break;
+            std::error_code entryEc;
+            if (entry.is_directory(entryEc) && !entryEc) folders.push_back(entry.path());
         }
         std::sort(folders.begin(), folders.end(),
                   [](const fs::path& a, const fs::path& b) {
                       return a.filename().string() < b.filename().string();
                   });
         for (const auto& folder : folders) {
+            std::error_code fileEc;
             fs::path audioPath = folder / "audio.mp3";
-            if (!fs::exists(audioPath)) continue;
+            if (!fs::exists(audioPath, fileEc) || fileEc) continue;
             StageInfo stage;
             stage.id = folder.filename().string();
             stage.bestScore = scoreManager_.getBestScore(stage.id);
             stage.bestRank = scoreManager_.getBestRank(stage.id);
             fs::path infoPath = folder / "info.txt";
             fs::path beatmapPath = folder / "beatmap.csv";
-            if (fs::exists(infoPath)) parseInfoTxt(infoPath, stage);
+            if (fs::exists(infoPath, fileEc) && !fileEc) parseInfoTxt(infoPath, stage);
             if (stage.title.empty()) stage.title = stage.id;
             if (stage.artist.empty()) stage.artist = "Desconhecido";
             if (stage.difficulty.empty()) stage.difficulty = "Medio";
-            if (fs::exists(beatmapPath)) parseBeatmapCsv(beatmapPath, stage.notes);
+            if (fs::exists(beatmapPath, fileEc) && !fileEc) parseBeatmapCsv(beatmapPath, stage.notes);
             stages_.push_back(stage);
         }
 
@@ -365,6 +464,7 @@ private:
 
     void enterStageSelect(const std::string& preferredStageId = "") {
         gameState_ = GameState::STAGE_SELECT;
+        stageSelectNoticeVisible_ = false;
         if (stages_.empty()) {
             stageSelectSelected_ = 0;
             stopStagePreview();
@@ -447,6 +547,7 @@ private:
     // ================= Inicializacao de alvos (fase) =================
     void initStageTargets() {
         targets_.clear();
+        if (!hasSelectedStage()) return;
         const auto& notes = stages_[stageSelectSelected_].notes;
         targets_.reserve(notes.size());
         int r = scaledTargetRadius();
@@ -521,12 +622,22 @@ private:
         stageSelectSelected_ = std::clamp(stageSelectSelected_, 0, static_cast<int>(stages_.size()) - 1);
 
         const auto& stage = stages_[stageSelectSelected_];
+        if (stage.notes.empty()) {
+            stageSelectNotice_ = "Fase sem beatmap! Crie um no Gravador de Beatmap.";
+            stageSelectNoticeTime_ = std::chrono::steady_clock::now();
+            stageSelectNoticeVisible_ = true;
+            return;
+        }
+
         fs::path audioPath = fs::path("songs") / stage.id / "audio.mp3";
         stopStagePreview();
         menuBgmActive_ = false;
 
         if (!sound_.loadMusic(audioPath.string(), false)) {
             std::cerr << "[Erro] Nao foi possivel carregar o audio da fase: " << audioPath << std::endl;
+            stageSelectNotice_ = "Erro ao carregar audio da fase.";
+            stageSelectNoticeTime_ = std::chrono::steady_clock::now();
+            stageSelectNoticeVisible_ = true;
             return;
         }
 
@@ -544,6 +655,9 @@ private:
         pulseActive_ = false;
         currentBeatFraction_ = 0.0;
         stageMusicStarted_ = false;
+        lastStageTimeMs_ = 0.0;
+        stageEndGraceActive_ = false;
+        stageEndGraceElapsedMs_ = 0.0;
         initStageTargets();
     }
 
@@ -627,9 +741,12 @@ public:
         cv::Mat firstFrame;
         cap_ >> firstFrame;
         if (firstFrame.empty()) {
+            cap_.release();
+            cv::destroyAllWindows();
             throw std::runtime_error("A webcam abriu, mas retornou um frame inicial vazio.");
         }
 
+        cv::flip(firstFrame, firstFrame, 1);
         frameWidth_ = firstFrame.cols;
         frameHeight_ = firstFrame.rows;
         std::cout << "Resolucao ativa: " << frameWidth_ << "x" << frameHeight_ << std::endl;
@@ -643,6 +760,7 @@ public:
             {"JOGAR", "Vai para o seletor de fases"},
             {"TUTORIAL", "Modo de treino com alvos aleatorios"},
             {"GRAVADOR DE BEATMAP", "Cria beatmap.csv com o mouse"},
+            {"CALIBRAR COR", "Ajusta os limites HSV do rastreador vermelho"},
             {"SAIR", "Encerra o programa"}
         };
 
@@ -657,12 +775,16 @@ public:
             {"Voltar ao Seletor"}
         };
 
-        sound_.init("bolha.mp3", "background.mp3");
-        sound_.playMusic();
-        menuBgmActive_ = true;
+        if (!sound_.init("bolha.mp3", "background.mp3")) {
+            std::cerr << "[Aviso] Jogo iniciando sem audio." << std::endl;
+        } else {
+            sound_.playMusic();
+            menuBgmActive_ = true;
+        }
 
         scoreManager_.load("scores.csv");
         loadStages();
+        tracker_.loadConfig("tracker_config.txt");
     }
 
     ~RhythmGame() {
@@ -685,8 +807,10 @@ public:
                    "   Erros: " + std::to_string(misses_) +
                    "   Velocidade: " + tutorialSpeedName();
         } else {
-            int maxPossible = computeMaxPossibleScore(
-                static_cast<int>(stages_[stageSelectSelected_].notes.size()));
+            int noteCount = hasSelectedStage()
+                                ? static_cast<int>(stages_[stageSelectSelected_].notes.size())
+                                : static_cast<int>(targets_.size());
+            int maxPossible = computeMaxPossibleScore(noteCount);
             text = "Pontos: " + std::to_string(score_) +
                    "   Combo: " + std::to_string(combo_) +
                    "   Erros: " + std::to_string(misses_) +
@@ -721,8 +845,12 @@ public:
                 targets_[i].draw(frame, isCurrent, pulseActive_, currentBeatFraction_);
             }
         } else {
-            double currentTimeMs = sound_.getMusicTimeMs();
-            for (auto& target : targets_) {
+            double currentTimeMs = stageEndGraceActive_
+                                       ? (lastStageTimeMs_ + stageEndGraceElapsedMs_)
+                                       : sound_.getMusicTimeMs();
+            // Ordem reversa para manter a proxima nota sempre desenhada por cima
+            for (auto it = targets_.rbegin(); it != targets_.rend(); ++it) {
+                auto& target = *it;
                 if (target.isCompleted() || !target.isVisible()) continue;
                 int appearTime = target.getTempoMs() - target.getDuracaoMs();
                 double fraction = (currentTimeMs - appearTime) / static_cast<double>(target.getDuracaoMs());
@@ -769,14 +897,40 @@ public:
     }
 
     // ================= Atualizacao: fase =================
-    void updateStage() {
+    void updateStage(double dt) {
         if (!stageMusicStarted_) return;
-        double currentTimeMs = sound_.getMusicTimeMs();
+
+        double currentTimeMs = 0.0;
+        if (!stageEndGraceActive_) {
+            currentTimeMs = sound_.getMusicTimeMs();
+            lastStageTimeMs_ = std::max(lastStageTimeMs_, currentTimeMs);
+            if (sound_.isMusicFinished()) {
+                stageEndGraceActive_ = true;
+                stageEndGraceElapsedMs_ = 0.0;
+            }
+        } else {
+            stageEndGraceElapsedMs_ += std::clamp(dt, 0.0, 0.1) * 1000.0;
+            currentTimeMs = lastStageTimeMs_ + stageEndGraceElapsedMs_;
+        }
+
         activateStageTargets(currentTimeMs);
         checkStageHits(currentTimeMs);
         expireStageTargets(currentTimeMs);
-        if (sound_.isMusicFinished()) {
-            showResults();
+
+        if (stageEndGraceActive_) {
+            bool allDone = std::all_of(targets_.begin(), targets_.end(),
+                                       [](const Target& t) { return t.isCompleted(); });
+            if (allDone || stageEndGraceElapsedMs_ >= kStageLateWindowMs) {
+                for (auto& target : targets_) {
+                    if (!target.isCompleted()) {
+                        target.markMissed();
+                        misses_++;
+                        combo_ = 0;
+                        score_ = std::max(0, score_ - kMissPenalty);
+                    }
+                }
+                showResults();
+            }
         }
     }
 
@@ -787,8 +941,12 @@ public:
         resultItems_.push_back({"Voltar ao Seletor"});
         resultSelected_ = 0;
 
-        // Persistencia de recorde: atualiza em disco e em memoria se o novo score for maior.
+        if (!hasSelectedStage()) return;
+
+        // Persistencia de recorde: atualiza em disco e em memoria se houver notas e novo recorde.
         StageInfo& stage = stages_[stageSelectSelected_];
+        if (stage.notes.empty()) return;
+
         std::string rank = computeRank(score_, computeMaxPossibleScore(static_cast<int>(stage.notes.size())));
         if (scoreManager_.update(stage.id, score_, rank)) {
             stage.bestScore = score_;
@@ -805,7 +963,7 @@ public:
         drawCenteredText(frame, "SELECIONAR FASE", 48, 1.5, cv::Scalar(255, 255, 255), 3);
         tracker_.draw(frame);
 
-        if (stages_.empty()) {
+        if (!hasSelectedStage()) {
             drawCenteredText(frame, "Nenhuma fase encontrada em songs/", frame.rows / 2 - 20, 0.9,
                              cv::Scalar(100, 120, 255), 2);
             drawCenteredText(frame, "Estrutura esperada:", frame.rows / 2 + 25, 0.7,
@@ -860,11 +1018,28 @@ public:
                     cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
         py += 32;
         cv::putText(frame, "Alvos: " + std::to_string(sel.notes.size()), cv::Point(panelX + 16, py), cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                    cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
+                    sel.notes.empty() ? cv::Scalar(100, 120, 255) : cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
         py += 32;
         cv::putText(frame, "Recorde: " + std::to_string(sel.bestScore) + "  [" + sel.bestRank + "]",
                     cv::Point(panelX + 16, py), cv::FONT_HERSHEY_SIMPLEX, 0.6,
                     cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
+
+        if (sel.notes.empty() && py + 34 < topY + panelH) {
+            py += 34;
+            cv::putText(frame, "Sem beatmap.csv (use o Gravador)",
+                        cv::Point(panelX + 16, py), cv::FONT_HERSHEY_SIMPLEX, 0.52,
+                        cv::Scalar(100, 180, 255), 1, cv::LINE_AA);
+        }
+
+        if (stageSelectNoticeVisible_) {
+            double msSince = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - stageSelectNoticeTime_).count();
+            if (msSince < 2500.0) {
+                drawToast(frame, stageSelectNotice_, frame.cols / 2, frame.rows - 68, cv::Scalar(100, 200, 255));
+            } else {
+                stageSelectNoticeVisible_ = false;
+            }
+        }
 
         drawCenteredText(frame, "[Setas/W-S] Navegar   [Enter/Espaco] Jogar   [ESC] Voltar",
                          frame.rows - 28, 0.65, cv::Scalar(220, 220, 220), 1);
@@ -934,6 +1109,11 @@ public:
         dimBackground(frame, 0.65);
         drawCenteredText(frame, "RESULTADOS", 62, 1.9, cv::Scalar(255, 255, 255), 4);
 
+        if (!hasSelectedStage()) {
+            drawCenteredText(frame, "[ESC] Voltar", frame.rows - 28, 0.65, cv::Scalar(220, 220, 220), 2);
+            return;
+        }
+
         const StageInfo& stage = stages_[stageSelectSelected_];
         int totalNotes = static_cast<int>(stage.notes.size());
         int maxPossible = computeMaxPossibleScore(totalNotes);
@@ -989,7 +1169,7 @@ public:
     }
 
     void addRecorderNote(int x, int y) {
-        if (!recorderActive_ || recorderPaused_) return;
+        if (gameState_ != GameState::RECORDER || !recorderActive_ || recorderPaused_) return;
         double currentTimeMs = sound_.getMusicTimeMs();
 
         BeatmapNote note;
@@ -1007,7 +1187,16 @@ public:
     }
 
     void renderRecorder(cv::Mat& frame) {
-        for (const auto& note : recorderNotes_) {
+        int currentMs = static_cast<int>(std::lround(sound_.getMusicTimeMs()));
+
+        // Exibe apenas as notas recentes para evitar poluicao visual em musicas longas
+        const size_t maxVisibleNotes = 12;
+        size_t startIdx = (recorderNotes_.size() > maxVisibleNotes)
+                              ? (recorderNotes_.size() - maxVisibleNotes)
+                              : 0;
+        for (size_t i = startIdx; i < recorderNotes_.size(); ++i) {
+            const auto& note = recorderNotes_[i];
+            if (currentMs - note.tempoMs > 3000) continue;
             cv::Point pt(mapBeatmapX(note.x), mapBeatmapY(note.y));
             cv::circle(frame, pt, 22, cv::Scalar(0, 200, 255), 2, cv::LINE_AA);
             cv::circle(frame, pt, 6, cv::Scalar(0, 200, 255), -1, cv::LINE_AA);
@@ -1024,7 +1213,6 @@ public:
         }
 
         std::string status = recorderPaused_ ? " [PAUSADO]" : "";
-        int currentMs = static_cast<int>(std::lround(sound_.getMusicTimeMs()));
 
         cv::putText(frame, "GRAVADOR DE BEATMAP" + status, cv::Point(25, 40),
                     cv::FONT_HERSHEY_SIMPLEX, 0.95, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
@@ -1033,15 +1221,26 @@ public:
         cv::putText(frame, "Duracao: " + std::to_string(recorderDurationMs_) + " ms   Notas: " +
                     std::to_string(recorderNotes_.size()),
                     cv::Point(25, 102), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
+
+        if (recorderNoticeVisible_) {
+            double msSince = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - recorderNoticeTime_).count();
+            if (msSince < 2200.0) {
+                drawToast(frame, recorderNotice_, frame.cols / 2, frame.rows - 68, cv::Scalar(100, 200, 255));
+            } else {
+                recorderNoticeVisible_ = false;
+            }
+        }
+
         cv::putText(frame, "1/2/3 Duracao | +/- Ajusta | Espaco Pausa | Z/Backspace Desfaz | S Salva | ESC Cancela",
                     cv::Point(25, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX, 0.52,
                     cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
     }
 
-    void saveRecorderBeatmap() {
+    bool saveRecorderBeatmap() {
         if (recorderNotes_.empty()) {
             std::cout << "[Recorder] Nenhuma nota gravada; beatmap.csv nao foi alterado." << std::endl;
-            return;
+            return false;
         }
         std::sort(recorderNotes_.begin(), recorderNotes_.end(),
                   [](const BeatmapNote& a, const BeatmapNote& b) { return a.tempoMs < b.tempoMs; });
@@ -1051,7 +1250,7 @@ public:
         std::ofstream file(path);
         if (!file.is_open()) {
             std::cerr << "[Recorder] Nao foi possivel salvar " << path << std::endl;
-            return;
+            return false;
         }
         file << "tempo_ms,x,y,duracao_ms\n";
         for (const auto& n : recorderNotes_) {
@@ -1059,6 +1258,7 @@ public:
         }
         std::cout << "[Recorder] Beatmap salvo em " << path << " (" << recorderNotes_.size() << " notas)" << std::endl;
         loadStages();
+        return true;
     }
 
     void stopRecorder(GameState nextState, const std::string& preferredStageId = "") {
@@ -1067,11 +1267,281 @@ public:
         recorderActive_ = false;
         recorderPaused_ = false;
         recorderHasFlash_ = false;
+        recorderNoticeVisible_ = false;
 
         if (nextState == GameState::STAGE_SELECT) {
             enterStageSelect(preferredStageId);
         } else {
             gameState_ = nextState;
+        }
+    }
+
+    // ================= Calibracao de cor =================
+    CalibrationLayout computeCalibrationLayout() const {
+        CalibrationLayout l;
+        l.panelW = std::clamp(frameWidth_ / 3, 260, std::max(260, frameWidth_ - 160));
+        l.panelX = std::max(0, frameWidth_ - l.panelW);
+        l.previewTop = 78;
+        l.previewMaxH = std::clamp(frameHeight_ / 5, 50, 110);
+        l.slidersTop = l.previewTop + l.previewMaxH + 30;
+        l.footerTop = std::max(l.slidersTop + 170, frameHeight_ - 96);
+        l.sliderH = 16;
+        int availSlidersH = std::max(170, l.footerTop - 16 - l.slidersTop);
+        l.sliderStep = std::clamp(availSlidersH / 5, 34, 68);
+        return l;
+    }
+
+    void rebuildCalibrationSliders() {
+        CalibrationLayout l = computeCalibrationLayout();
+        int sliderW = std::max(120, l.panelW - 44);
+        int sliderX = l.panelX + 22;
+
+        bool single = tracker_.getUseSingleHueRange();
+
+        cal_.sliders[0].rect = cv::Rect(sliderX, l.slidersTop, sliderW, l.sliderH);
+        cal_.sliders[0].label = single ? "H Min" : "H Baixo Max";
+        cal_.sliders[0].minVal = 0.0;
+        cal_.sliders[0].maxVal = 180.0;
+        cal_.sliders[0].step = 1.0;
+        cal_.sliders[0].value = single ? tracker_.getHSingleMin() : tracker_.getHLowMax();
+
+        cal_.sliders[1].rect = cv::Rect(sliderX, l.slidersTop + l.sliderStep, sliderW, l.sliderH);
+        cal_.sliders[1].label = single ? "H Max" : "H Alto Min";
+        cal_.sliders[1].minVal = 0.0;
+        cal_.sliders[1].maxVal = 180.0;
+        cal_.sliders[1].step = 1.0;
+        cal_.sliders[1].value = single ? tracker_.getHSingleMax() : tracker_.getHHighMin();
+
+        cal_.sliders[2].rect = cv::Rect(sliderX, l.slidersTop + 2 * l.sliderStep, sliderW, l.sliderH);
+        cal_.sliders[2].label = "Saturacao Min (S)";
+        cal_.sliders[2].minVal = 0.0;
+        cal_.sliders[2].maxVal = 255.0;
+        cal_.sliders[2].step = 1.0;
+        cal_.sliders[2].value = tracker_.getSMin();
+
+        cal_.sliders[3].rect = cv::Rect(sliderX, l.slidersTop + 3 * l.sliderStep, sliderW, l.sliderH);
+        cal_.sliders[3].label = "Brilho Min (V)";
+        cal_.sliders[3].minVal = 0.0;
+        cal_.sliders[3].maxVal = 255.0;
+        cal_.sliders[3].step = 1.0;
+        cal_.sliders[3].value = tracker_.getVMin();
+
+        cal_.sliders[4].rect = cv::Rect(sliderX, l.slidersTop + 4 * l.sliderStep, sliderW, l.sliderH);
+        cal_.sliders[4].label = "Area Minima (px)";
+        cal_.sliders[4].minVal = 50.0;
+        cal_.sliders[4].maxVal = 5000.0;
+        cal_.sliders[4].step = 50.0;
+        cal_.sliders[4].value = tracker_.getMinArea();
+
+        cal_.selectedSlider = std::clamp(cal_.selectedSlider, 0, 4);
+    }
+
+    void enterCalibration() {
+        gameState_ = GameState::CALIBRATION;
+        cal_ = CalibrationUI{};
+        rebuildCalibrationSliders();
+        cv::setMouseCallback(windowName_, onCalibrationMouse, this);
+        cal_.message = "Clique no objeto para auto-calibrar";
+        cal_.messageTime = std::chrono::steady_clock::now();
+        cal_.messageVisible = true;
+    }
+
+    void exitCalibration() {
+        tracker_.saveConfig("tracker_config.txt");
+        cv::setMouseCallback(windowName_, nullptr, nullptr);
+        gameState_ = GameState::MAIN_MENU;
+    }
+
+    static void onCalibrationMouse(int event, int x, int y, int /*flags*/, void* userdata) {
+        if (!userdata) return;
+        RhythmGame* self = static_cast<RhythmGame*>(userdata);
+        self->handleCalibrationMouse(event, x, y);
+    }
+
+    void handleCalibrationMouse(int event, int x, int y) {
+        if (gameState_ != GameState::CALIBRATION) return;
+
+        if (event == cv::EVENT_LBUTTONDOWN) {
+            for (int i = 0; i < 5; ++i) {
+                cv::Rect hitRect(cal_.sliders[i].rect.x,
+                                 cal_.sliders[i].rect.y - 6,
+                                 cal_.sliders[i].rect.width,
+                                 cal_.sliders[i].rect.height + 12);
+                if (hitRect.contains(cv::Point(x, y))) {
+                    cal_.selectedSlider = i;
+                    cal_.dragging = true;
+                    cal_.dragSlider = i;
+                    updateSliderFromMouse(i, x);
+                    return;
+                }
+            }
+
+            CalibrationLayout l = computeCalibrationLayout();
+            if (x < l.panelX && !lastCleanFrame_.empty()) {
+                tracker_.calibrateFromPoint(lastCleanFrame_, cv::Point(x, y), 10);
+                rebuildCalibrationSliders();
+                savePendingConfig();
+                sound_.playPop();
+                cal_.flashPoint = cv::Point(x, y);
+                cal_.flashActive = true;
+                cal_.flashTime = std::chrono::steady_clock::now();
+                cal_.message = "Auto-calibrado e salvo em tracker_config.txt!";
+                cal_.messageTime = std::chrono::steady_clock::now();
+                cal_.messageVisible = true;
+            }
+        } else if (event == cv::EVENT_MOUSEMOVE && cal_.dragging && cal_.dragSlider >= 0) {
+            updateSliderFromMouse(cal_.dragSlider, x);
+        } else if (event == cv::EVENT_LBUTTONUP) {
+            if (cal_.dragging) {
+                cal_.dragging = false;
+                cal_.dragSlider = -1;
+                savePendingConfig();
+            }
+        }
+    }
+
+    void updateSliderFromMouse(int sliderIdx, int mouseX) {
+        auto& s = cal_.sliders[sliderIdx];
+        double t = static_cast<double>(mouseX - s.rect.x) / std::max(1, s.rect.width);
+        t = std::clamp(t, 0.0, 1.0);
+        double val = std::lround(s.minVal + t * (s.maxVal - s.minVal));
+        s.value = std::clamp(val, s.minVal, s.maxVal);
+        applySliderValue(sliderIdx, s.value);
+    }
+
+    void applySliderValue(int sliderIdx, double val) {
+        int iv = static_cast<int>(std::lround(val));
+        bool single = tracker_.getUseSingleHueRange();
+        switch (sliderIdx) {
+            case 0:
+                if (single) {
+                    tracker_.setHSingleMin(iv);
+                    if (iv > tracker_.getHSingleMax()) {
+                        tracker_.setHSingleMax(iv);
+                        cal_.sliders[1].value = static_cast<double>(iv);
+                    }
+                } else {
+                    tracker_.setHLowMax(iv);
+                }
+                break;
+            case 1:
+                if (single) {
+                    tracker_.setHSingleMax(iv);
+                    if (iv < tracker_.getHSingleMin()) {
+                        tracker_.setHSingleMin(iv);
+                        cal_.sliders[0].value = static_cast<double>(iv);
+                    }
+                } else {
+                    tracker_.setHHighMin(iv);
+                }
+                break;
+            case 2: tracker_.setSMin(iv); break;
+            case 3: tracker_.setVMin(iv); break;
+            case 4: tracker_.setMinArea(val); break;
+        }
+    }
+
+    void savePendingConfig() {
+        tracker_.saveConfig("tracker_config.txt");
+    }
+
+    void renderCalibration(cv::Mat& frame) {
+        tracker_.draw(frame);
+
+        CalibrationLayout l = computeCalibrationLayout();
+
+        cv::rectangle(frame, cv::Rect(l.panelX, 0, l.panelW, frame.rows), cv::Scalar(20, 25, 35), -1, cv::LINE_AA);
+        cv::rectangle(frame, cv::Rect(l.panelX, 0, l.panelW, frame.rows), cv::Scalar(80, 100, 130), 2, cv::LINE_AA);
+
+        cv::putText(frame, "CALIBRACAO DE COR", cv::Point(l.panelX + 16, 34),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.72, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+
+        std::string modeLabel = tracker_.getUseSingleHueRange() ? " [Unica]" : " [Dupla]";
+        std::string statusText = (tracker_.isDetected() ? "DETECTADO" : "NAO DETECTADO") + modeLabel;
+        cv::Scalar statusColor = tracker_.isDetected() ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 80, 255);
+        cv::putText(frame, statusText, cv::Point(l.panelX + 16, 62),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.56, statusColor, 2, cv::LINE_AA);
+
+        const cv::Mat& mask = tracker_.getMask();
+        if (!mask.empty() && mask.cols > 0 && mask.rows > 0) {
+            int maxW = std::max(1, l.panelW - 32);
+            int previewW = maxW;
+            int previewH = static_cast<int>(std::lround(previewW * static_cast<double>(mask.rows) / mask.cols));
+            if (previewH > l.previewMaxH) {
+                previewH = l.previewMaxH;
+                previewW = static_cast<int>(std::lround(previewH * static_cast<double>(mask.cols) / mask.rows));
+            }
+            previewW = std::clamp(previewW, 1, maxW);
+            previewH = std::clamp(previewH, 1, l.previewMaxH);
+
+            int px = l.panelX + (l.panelW - previewW) / 2;
+            int py = l.previewTop + (l.previewMaxH - previewH) / 2;
+
+            if (px >= 0 && py >= 0 && px + previewW <= frame.cols && py + previewH <= frame.rows) {
+                cv::Mat maskBgr, maskResized;
+                cv::cvtColor(mask, maskBgr, cv::COLOR_GRAY2BGR);
+                cv::resize(maskBgr, maskResized, cv::Size(previewW, previewH), 0, 0, cv::INTER_NEAREST);
+                maskResized.copyTo(frame(cv::Rect(px, py, previewW, previewH)));
+                cv::rectangle(frame, cv::Rect(px, py, previewW, previewH), cv::Scalar(100, 130, 160), 1, cv::LINE_AA);
+            }
+        }
+
+        for (int i = 0; i < 5; ++i) {
+            const auto& s = cal_.sliders[i];
+            bool active = (i == cal_.selectedSlider);
+            bool dragging = (cal_.dragSlider == i);
+
+            cv::rectangle(frame, s.rect, cv::Scalar(60, 70, 90), -1, cv::LINE_AA);
+            cv::rectangle(frame, s.rect,
+                          (active || dragging) ? cv::Scalar(150, 255, 200) : cv::Scalar(100, 130, 160),
+                          1, cv::LINE_AA);
+
+            double t = (s.value - s.minVal) / std::max(1.0, s.maxVal - s.minVal);
+            t = std::clamp(t, 0.0, 1.0);
+            int fillW = static_cast<int>(std::lround(s.rect.width * t));
+            if (fillW > 0) {
+                cv::rectangle(frame, cv::Rect(s.rect.x, s.rect.y, fillW, s.rect.height),
+                              (active || dragging) ? cv::Scalar(0, 255, 150) : cv::Scalar(0, 150, 255),
+                              -1, cv::LINE_AA);
+            }
+
+            std::string valText = s.label + ": " + std::to_string(static_cast<int>(std::lround(s.value)));
+            cv::putText(frame, valText, cv::Point(s.rect.x, s.rect.y - 6),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.48, cv::Scalar(225, 225, 225), 1, cv::LINE_AA);
+
+            if (active && !dragging) {
+                cv::rectangle(frame, s.rect, cv::Scalar(255, 255, 0), 2, cv::LINE_AA);
+            }
+        }
+
+        int fy = l.footerTop;
+        cv::putText(frame, "Cima/Baixo: selecionar slider", cv::Point(l.panelX + 16, fy),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.46, cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
+        cv::putText(frame, "Esq/Dir: ajustar valor", cv::Point(l.panelX + 16, fy + 18),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.46, cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
+        cv::putText(frame, "T: faixa dupla/unica  R: padrao", cv::Point(l.panelX + 16, fy + 36),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.46, cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
+        cv::putText(frame, "Clique video: auto-calibrar  ESC: sair", cv::Point(l.panelX + 16, fy + 54),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.46, cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
+
+        if (cal_.flashActive) {
+            double msSince = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - cal_.flashTime).count();
+            if (msSince < 180.0) {
+                cv::circle(frame, cal_.flashPoint, 30, cv::Scalar(0, 255, 0), 3, cv::LINE_AA);
+            } else {
+                cal_.flashActive = false;
+            }
+        }
+
+        if (cal_.messageVisible) {
+            double msSince = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - cal_.messageTime).count();
+            if (msSince < 2500.0) {
+                drawToast(frame, cal_.message, l.panelX / 2, frame.rows - 32, cv::Scalar(0, 255, 150));
+            } else {
+                cal_.messageVisible = false;
+            }
         }
     }
 
@@ -1091,6 +1561,9 @@ public:
             }
 
             cv::flip(frame, frame, 1);
+            if (gameState_ == GameState::CALIBRATION) {
+                frame.copyTo(lastCleanFrame_);
+            }
 
             tracker_.update(frame);
 
@@ -1118,11 +1591,14 @@ public:
                                     gameState_ = GameState::RECORDER_SELECT;
                                     recorderFolders_.clear();
                                     {
+                                        std::error_code ec;
                                         fs::path songsDir = "songs";
-                                        if (fs::exists(songsDir) && fs::is_directory(songsDir)) {
-                                            for (const auto& entry : fs::directory_iterator(songsDir)) {
-                                                if (entry.is_directory() &&
-                                                    fs::exists(entry.path() / "audio.mp3")) {
+                                        if (fs::exists(songsDir, ec) && !ec && fs::is_directory(songsDir, ec) && !ec) {
+                                            for (const auto& entry : fs::directory_iterator(songsDir, ec)) {
+                                                if (ec) break;
+                                                std::error_code entryEc;
+                                                if (entry.is_directory(entryEc) && !entryEc &&
+                                                    fs::exists(entry.path() / "audio.mp3", entryEc) && !entryEc) {
                                                     recorderFolders_.push_back(entry.path().filename().string());
                                                 }
                                             }
@@ -1132,10 +1608,49 @@ public:
                                     }
                                     break;
                                 case 3:
+                                    enterCalibration();
+                                    break;
+                                case 4:
                                     return;
                             }
                         } else if (isBackKey(key)) {
                             return;
+                        } else if (key == 'c' || key == 'C') {
+                            enterCalibration();
+                        }
+                    }
+                    break;
+                }
+
+                case GameState::CALIBRATION: {
+                    renderCalibration(frame);
+                    if (key != -1) {
+                        if (isUpKey(key)) {
+                            cal_.selectedSlider = (cal_.selectedSlider > 0) ? cal_.selectedSlider - 1 : 4;
+                            rebuildCalibrationSliders();
+                        } else if (isDownKey(key)) {
+                            cal_.selectedSlider = (cal_.selectedSlider < 4) ? cal_.selectedSlider + 1 : 0;
+                            rebuildCalibrationSliders();
+                        } else if (isLeftKey(key)) {
+                            auto& s = cal_.sliders[cal_.selectedSlider];
+                            s.value = std::clamp(s.value - s.step, s.minVal, s.maxVal);
+                            applySliderValue(cal_.selectedSlider, s.value);
+                            savePendingConfig();
+                        } else if (isRightKey(key)) {
+                            auto& s = cal_.sliders[cal_.selectedSlider];
+                            s.value = std::clamp(s.value + s.step, s.minVal, s.maxVal);
+                            applySliderValue(cal_.selectedSlider, s.value);
+                            savePendingConfig();
+                        } else if (key == 't' || key == 'T') {
+                            tracker_.setUseSingleHueRange(!tracker_.getUseSingleHueRange());
+                            rebuildCalibrationSliders();
+                            savePendingConfig();
+                        } else if (key == 'r' || key == 'R') {
+                            tracker_.resetCalibration();
+                            rebuildCalibrationSliders();
+                            savePendingConfig();
+                        } else if (isBackKey(key)) {
+                            exitCalibration();
                         }
                     }
                     break;
@@ -1148,9 +1663,11 @@ public:
                             stageSelectSelected_ = (stageSelectSelected_ > 0)
                                                        ? stageSelectSelected_ - 1
                                                        : static_cast<int>(stages_.size()) - 1;
+                            stageSelectNoticeVisible_ = false;
                             playStagePreview(stages_[stageSelectSelected_]);
                         } else if (!stages_.empty() && isDownKey(key)) {
                             stageSelectSelected_ = (stageSelectSelected_ + 1) % static_cast<int>(stages_.size());
+                            stageSelectNoticeVisible_ = false;
                             playStagePreview(stages_[stageSelectSelected_]);
                         } else if (!stages_.empty() && isConfirmKey(key)) {
                             startStage();
@@ -1216,7 +1733,7 @@ public:
                     if (gameMode_ == GameMode::TUTORIAL) {
                         updateTutorial(dt);
                     } else {
-                        updateStage();
+                        updateStage(dt);
                     }
 
                     if (gameState_ == GameState::PLAYING) {
@@ -1255,11 +1772,19 @@ public:
                                          cv::Scalar(100, 120, 255), 2);
                         drawCenteredText(frame, "[ESC] Voltar", frame.rows - 35, 0.7, cv::Scalar(220, 220, 220), 1);
                     } else {
-                        for (size_t i = 0; i < recorderFolders_.size(); ++i) {
-                            bool active = (i == static_cast<size_t>(recorderSelectSelected_));
+                        int topY = 110;
+                        int rowH = 42;
+                        int availH = std::max(rowH, frame.rows - topY - 70);
+                        int visible = std::max(1, availH / rowH);
+                        int maxStart = std::max(0, static_cast<int>(recorderFolders_.size()) - visible);
+                        int start = std::clamp(recorderSelectSelected_ - visible / 2, 0, maxStart);
+
+                        for (int i = 0; i < visible && (start + i) < static_cast<int>(recorderFolders_.size()); ++i) {
+                            int idx = start + i;
+                            bool active = (idx == recorderSelectSelected_);
                             cv::Scalar color = active ? cv::Scalar(120, 255, 140) : cv::Scalar(210, 210, 210);
-                            cv::putText(frame, (active ? "> " : "  ") + recorderFolders_[i],
-                                        cv::Point(80, 120 + static_cast<int>(i) * 40),
+                            cv::putText(frame, (active ? "> " : "  ") + recorderFolders_[idx],
+                                        cv::Point(80, topY + i * rowH),
                                         cv::FONT_HERSHEY_SIMPLEX, 0.8, color, 2, cv::LINE_AA);
                         }
                         drawCenteredText(frame, "[Setas/W-S] Navegar   [Enter] Gravar   [ESC] Voltar",
@@ -1283,6 +1808,7 @@ public:
                                 recorderActive_ = true;
                                 recorderPaused_ = false;
                                 recorderHasFlash_ = false;
+                                recorderNoticeVisible_ = false;
                                 gameState_ = GameState::RECORDER;
                                 sound_.playMusic();
                                 cv::setMouseCallback(windowName_, onRecorderMouse, this);
@@ -1316,8 +1842,14 @@ public:
                                 sound_.playPop();
                             }
                         } else if (key == 's' || key == 'S') {
-                            saveRecorderBeatmap();
-                            stopRecorder(GameState::STAGE_SELECT, recorderStageId_);
+                            if (recorderNotes_.empty()) {
+                                recorderNotice_ = "Grave ao menos uma nota antes de salvar!";
+                                recorderNoticeTime_ = std::chrono::steady_clock::now();
+                                recorderNoticeVisible_ = true;
+                            } else {
+                                saveRecorderBeatmap();
+                                stopRecorder(GameState::STAGE_SELECT, recorderStageId_);
+                            }
                         } else if (isBackKey(key)) {
                             stopRecorder(GameState::RECORDER_SELECT);
                         } else if (key == '1') {
@@ -1327,7 +1859,7 @@ public:
                         } else if (key == '3') {
                             recorderDurationMs_ = 700;
                         } else if (key == '+' || key == '=') {
-                            recorderDurationMs_ += 100;
+                            recorderDurationMs_ = std::min(kRecorderMaxDurationMs, recorderDurationMs_ + 100);
                         } else if (key == '-') {
                             recorderDurationMs_ = std::max(100, recorderDurationMs_ - 100);
                         }
