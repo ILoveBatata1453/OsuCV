@@ -1,12 +1,12 @@
 # OsuCV RedTracker calibration config
 useSingleHueRange = 0
-hLowMax = 6
-hHighMin = 166
-hSingleMin = 153
-hSingleMax = 173
-sMin = 185
-vMin = 77
-minArea = 650
+hLowMax = 9
+hHighMin = 172
+hSingleMin = 10
+hSingleMax = 30
+sMin = 136
+vMin = 121
+minArea = 800
 
 # Rastreamento (movimento rapido)
 blurK = 3

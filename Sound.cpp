@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <system_error>
+#include <cmath>
 
 namespace fs = std::filesystem;
 
@@ -34,6 +35,14 @@ struct SoundManager::Impl {
         if (musicLoaded) {
             ma_sound_set_volume(&music, musicMuted ? 0.0f : musicVolume);
         }
+    }
+
+    void syncPlayingState() {
+        if (!musicLoaded) {
+            musicPlaying = false;
+            return;
+        }
+        musicPlaying = (ma_sound_is_playing(&music) == MA_TRUE);
     }
 
     void unloadMusic() {
@@ -66,28 +75,44 @@ struct SoundManager::Impl {
     }
 };
 
-static fs::path findAudioFile(const std::string& filename) {
+static bool tryResolvePath(const fs::path& name, fs::path& out) {
     std::error_code ec;
-    fs::path name = fs::u8path(filename);
+    if (name.empty()) return false;
+
     if (fs::exists(name, ec) && !ec) {
         fs::path abs = fs::absolute(name, ec);
-        return ec ? name : abs;
+        out = ec ? name : abs;
+        return true;
     }
 
     fs::path current = fs::current_path(ec);
     if (!ec) {
         fs::path candidate = current / name;
         if (fs::exists(candidate, ec) && !ec) {
-            return candidate;
+            out = candidate;
+            return true;
         }
 
         fs::path parentCandidate = current.parent_path() / name;
         if (fs::exists(parentCandidate, ec) && !ec) {
-            return parentCandidate;
+            out = parentCandidate;
+            return true;
         }
     }
 
-    return name;
+    return false;
+}
+
+static fs::path findAudioFile(const std::string& filename) {
+    fs::path resolved;
+    // Tenta primeiro como UTF-8 e depois na codificacao nativa (compatibilidade com acentos no Windows).
+    fs::path utf8Name = fs::u8path(filename);
+    if (tryResolvePath(utf8Name, resolved)) return resolved;
+
+    fs::path nativeName(filename);
+    if (nativeName != utf8Name && tryResolvePath(nativeName, resolved)) return resolved;
+
+    return utf8Name;
 }
 
 static ma_result initSoundFromPath(ma_engine* engine, const fs::path& path,
@@ -113,42 +138,47 @@ bool SoundManager::init(const std::string& popFile, const std::string& bgmFile) 
     }
     impl.engineInitialized = true;
 
-    fs::path popPath = findAudioFile(popFile);
-    ma_result popResult = initSoundFromPath(
-        &impl.engine,
-        popPath,
-        MA_SOUND_FLAG_DECODE,
-        &impl.popSounds[0]
-    );
+    // Som de acerto (opcional quando popFile esta vazio)
+    if (!popFile.empty()) {
+        fs::path popPath = findAudioFile(popFile);
+        ma_result popResult = initSoundFromPath(
+            &impl.engine,
+            popPath,
+            MA_SOUND_FLAG_DECODE,
+            &impl.popSounds[0]
+        );
 
-    if (popResult != MA_SUCCESS) {
-        std::cerr << "Nao foi possivel carregar o som de acerto: " << popPath.string() << std::endl;
-    } else {
-        impl.popSoundInitialized[0] = true;
-        impl.popLoadedCount = 1;
+        if (popResult != MA_SUCCESS) {
+            std::cerr << "Nao foi possivel carregar o som de acerto: " << popPath.string() << std::endl;
+        } else {
+            impl.popSoundInitialized[0] = true;
+            impl.popLoadedCount = 1;
 
-        for (int i = 1; i < Impl::kPopPoolSize; ++i) {
-            if (ma_sound_init_copy(&impl.engine, &impl.popSounds[0], 0, nullptr, &impl.popSounds[i]) == MA_SUCCESS) {
-                impl.popSoundInitialized[i] = true;
-                impl.popLoadedCount++;
-            } else {
-                break;
+            for (int i = 1; i < Impl::kPopPoolSize; ++i) {
+                if (ma_sound_init_copy(&impl.engine, &impl.popSounds[0], 0, nullptr, &impl.popSounds[i]) == MA_SUCCESS) {
+                    impl.popSoundInitialized[i] = true;
+                    impl.popLoadedCount++;
+                } else {
+                    break;
+                }
             }
         }
     }
 
     // Carrega musica de fundo inicial (opcional)
-    fs::path bgmPath = findAudioFile(bgmFile);
-    if (initSoundFromPath(&impl.engine, bgmPath, MA_SOUND_FLAG_STREAM, &impl.music) == MA_SUCCESS) {
-        ma_sound_set_looping(&impl.music, MA_TRUE);
-        impl.musicLoaded = true;
-        impl.musicLoop = true;
-        impl.musicPlaying = false;
-        impl.applyMusicVolume();
-    } else {
-        std::cerr << "Musica de fundo nao encontrada (opcional): " << bgmPath.string() << std::endl;
-        impl.musicLoaded = false;
-        impl.musicLoop = false;
+    if (!bgmFile.empty()) {
+        fs::path bgmPath = findAudioFile(bgmFile);
+        if (initSoundFromPath(&impl.engine, bgmPath, MA_SOUND_FLAG_STREAM, &impl.music) == MA_SUCCESS) {
+            ma_sound_set_looping(&impl.music, MA_TRUE);
+            impl.musicLoaded = true;
+            impl.musicLoop = true;
+            impl.musicPlaying = false;
+            impl.applyMusicVolume();
+        } else {
+            std::cerr << "Musica de fundo nao encontrada (opcional): " << bgmPath.string() << std::endl;
+            impl.musicLoaded = false;
+            impl.musicLoop = false;
+        }
     }
 
     return true;
@@ -205,13 +235,15 @@ void SoundManager::playMusic() {
     auto& impl = *impl_;
     if (!impl.musicLoaded) return;
 
+    impl.syncPlayingState();
+
     // Se a faixa nao-looping ja chegou ao fim, reinicia do inicio.
-    if (!impl.musicLoop && ma_sound_at_end(&impl.music)) {
+    if (!impl.musicLoop && ma_sound_at_end(&impl.music) == MA_TRUE) {
         ma_sound_seek_to_pcm_frame(&impl.music, 0);
         impl.musicPlaying = false;
     }
 
-    if (impl.musicPlaying && ma_sound_is_playing(&impl.music) == MA_TRUE) return;
+    if (impl.musicPlaying) return;
     impl.applyMusicVolume();
     ma_sound_start(&impl.music);
     impl.musicPlaying = true;
@@ -220,7 +252,9 @@ void SoundManager::playMusic() {
 void SoundManager::pauseMusic() {
     if (!impl_) return;
     auto& impl = *impl_;
-    if (!impl.musicLoaded || !impl.musicPlaying) return;
+    if (!impl.musicLoaded) return;
+    impl.syncPlayingState();
+    if (!impl.musicPlaying) return;
     ma_sound_stop(&impl.music);  // pausa preservando o cursor
     impl.musicPlaying = false;
 }
@@ -228,8 +262,10 @@ void SoundManager::pauseMusic() {
 void SoundManager::resumeMusic() {
     if (!impl_) return;
     auto& impl = *impl_;
-    if (!impl.musicLoaded || impl.musicPlaying) return;
-    if (!impl.musicLoop && ma_sound_at_end(&impl.music)) return;
+    if (!impl.musicLoaded) return;
+    impl.syncPlayingState();
+    if (impl.musicPlaying) return;
+    if (!impl.musicLoop && ma_sound_at_end(&impl.music) == MA_TRUE) return;
     impl.applyMusicVolume();
     ma_sound_start(&impl.music);  // retoma a partir do cursor atual
     impl.musicPlaying = true;
@@ -248,9 +284,27 @@ void SoundManager::seekMusic(double seconds) {
     if (!impl_) return;
     auto& impl = *impl_;
     if (!impl.musicLoaded) return;
-    ma_uint32 sampleRate = ma_engine_get_sample_rate(&impl.engine);
-    ma_uint64 frame = static_cast<ma_uint64>(std::max(0.0, seconds) * static_cast<double>(sampleRate));
-    ma_sound_seek_to_pcm_frame(&impl.music, frame);
+
+    // Usa a taxa de amostragem real do arquivo de audio (nao a do engine).
+    ma_uint32 sampleRate = 0;
+    if (ma_sound_get_data_format(&impl.music, nullptr, nullptr, &sampleRate, nullptr, 0) != MA_SUCCESS ||
+        sampleRate == 0) {
+        sampleRate = ma_engine_get_sample_rate(&impl.engine);
+    }
+
+    double clampedSec = std::max(0.0, seconds);
+    ma_uint64 targetFrame = static_cast<ma_uint64>(std::llround(clampedSec * static_cast<double>(sampleRate)));
+
+    // Evita ultrapassar o fim da faixa e encerrar o gravador acidentalmente.
+    ma_uint64 totalFrames = 0;
+    if (ma_sound_get_length_in_pcm_frames(&impl.music, &totalFrames) == MA_SUCCESS && totalFrames > 0) {
+        const ma_uint64 margin = std::min<ma_uint64>(totalFrames - 1, static_cast<ma_uint64>(sampleRate / 20));
+        const ma_uint64 maxFrame = (totalFrames > margin + 1) ? (totalFrames - 1 - margin) : (totalFrames - 1);
+        targetFrame = std::min(targetFrame, maxFrame);
+    }
+
+    ma_sound_seek_to_pcm_frame(&impl.music, targetFrame);
+    impl.syncPlayingState();
 }
 
 double SoundManager::getMusicTimeMs() const {
@@ -259,6 +313,17 @@ double SoundManager::getMusicTimeMs() const {
     if (!impl.musicLoaded) return 0.0;
     float seconds = 0.0f;
     ma_sound_get_cursor_in_seconds(&impl.music, &seconds);
+    return static_cast<double>(seconds) * 1000.0;
+}
+
+double SoundManager::getMusicDurationMs() const {
+    if (!impl_) return 0.0;
+    auto& impl = *impl_;
+    if (!impl.musicLoaded) return 0.0;
+    float seconds = 0.0f;
+    if (ma_sound_get_length_in_seconds(&impl.music, &seconds) != MA_SUCCESS || seconds <= 0.0f) {
+        return 0.0;
+    }
     return static_cast<double>(seconds) * 1000.0;
 }
 

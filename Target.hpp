@@ -27,6 +27,7 @@ private:
     bool headHit_ = false;          // cabeca acertada: slider em andamento
     double headDeltaMs_ = 0.0;      // desvio da cabeca em relacao a tempoMs
     double heldMs_ = 0.0;           // tempo acumulado seguindo o caminho
+    double sliderTrackedMs_ = 0.0;  // tempo total efetivo de seguimento do slider
     bool holding_ = false;          // seguindo o caminho neste frame
 
 public:
@@ -58,12 +59,13 @@ public:
         center_ = cv::Point(x, y);
         hit_ = false;
         missed_ = false;
-        visible_ = false;  // inicia escondido, aparece em (tempoMs - duracaoMs)
+        visible_ = false;  // inicia escondido, aparece na previa/aproximacao
         path_.clear();
         sliderEndMs_ = 0;
         headHit_ = false;
         headDeltaMs_ = 0.0;
         heldMs_ = 0.0;
+        sliderTrackedMs_ = 0.0;
         holding_ = false;
     }
 
@@ -73,7 +75,9 @@ public:
         missed_ = false;
         visible_ = visible;
         headHit_ = false;
+        headDeltaMs_ = 0.0;
         heldMs_ = 0.0;
+        sliderTrackedMs_ = 0.0;
         holding_ = false;
     }
 
@@ -99,9 +103,12 @@ public:
     }
 
     // ----- Slider -----
-    // Caminho em coordenadas de tela. path[0] deve ser a cabeca.
+    // Caminho em coordenadas de tela. Garante que path_[0] coincida com a cabeca (center_).
     void setSliderData(const std::vector<cv::Point>& path, int endMs) {
         path_ = path;
+        if (!path_.empty()) {
+            path_[0] = center_;
+        }
         sliderEndMs_ = endMs;
     }
 
@@ -113,17 +120,21 @@ public:
     int getSliderEndMs() const { return sliderEndMs_; }
     double getHeadDeltaMs() const { return headDeltaMs_; }
     double getHeldMs() const { return heldMs_; }
+    double getTrackedMs() const { return sliderTrackedMs_; }
 
     // A cabeca foi acertada: some o circulo e o slider passa a ser seguido.
     void markHeadHit(double deltaMs) {
         headHit_ = true;
         headDeltaMs_ = deltaMs;
         visible_ = false;
+        heldMs_ = 0.0;
+        sliderTrackedMs_ = 0.0;
         holding_ = false;
     }
 
     void setHolding(bool holding) { holding_ = holding; }
     void addHeldMs(double ms) { heldMs_ += ms; }
+    void addTrackedMs(double ms) { sliderTrackedMs_ += ms; }
 
     // Progresso do slider (0 a 1) no instante timeMs.
     double progressAt(double timeMs) const {

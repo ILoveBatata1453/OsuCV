@@ -27,7 +27,8 @@ inline double vnorm(Vec2 a) { return std::hypot(a.x, a.y); }
 
 // Rastreador de objeto vermelho com:
 //  - mascara em dois niveis (frouxa para candidatos, estrita para confirmar nucleo)
-//  - filtro alpha-beta (posicao + velocidade, em px/s, com dt real)
+//  - filtro alpha-beta no centroide (posicao + velocidade, em px/s, com dt real)
+//  - offset suave para a ponta em movimento lento (sem saltos na velocidade)
 //  - janela de busca centrada na predicao, com fallback para o frame inteiro
 //  - coasting: mantem a estimativa por alguns frames quando o objeto some
 class RedTracker {
@@ -50,7 +51,7 @@ public:
         double beta = 0.25;          // ganho de velocidade (alpha-beta)
         double maxCoast = 5;         // frames sem medicao antes de considerar o alvo perdido
         double coastDamping = 0.85;  // amortecimento da velocidade durante a predicao
-        double tipFadeSpeed = 700;   // px/s: acima disso a medicao usa centroide em vez da ponta
+        double tipFadeSpeed = 700;   // px/s: acima disso a saida usa centroide em vez da ponta
         double maxSpeed = 4000;      // px/s: limite de seguranca da velocidade estimada
     };
 
@@ -93,12 +94,13 @@ private:
     int sMin_ = 145;
     int vMin_ = 80;
 
-    cv::Mat blurred_, hsv_, strictMask_, looseMask_;
+    cv::Mat blurred_, hsv_, strictMask_, looseMask_, fullMask_;
     cv::Mat openKernel_, closeKernel_;
 
-    // Estado do filtro
+    // Estado do filtro (pos_ e vel_ rastreiam sempre o centroide para coerencia com o gating)
     Vec2 pos_{-1.0, -1.0};
     Vec2 vel_{};
+    Vec2 tipOffset_{};           // (tip - centroid) suavizado
     bool initialized_ = false;   // true enquanto o alvo esta sendo rastreado
     bool detected_ = false;      // medicao valida neste frame
     int coast_ = 0;              // frames consecutivos sem medicao
@@ -113,6 +115,15 @@ private:
             static_cast<unsigned char>(s[2]) == 0xBF) {
             s.erase(0, 3);
         }
+    }
+
+    void resetFilterState() {
+        initialized_ = false;
+        detected_ = false;
+        coast_ = 0;
+        vel_ = Vec2{};
+        tipOffset_ = Vec2{};
+        bestContour_.clear();
     }
 
     // Monta mascara HSV para os limiares dados, respeitando o wrap de hue.
@@ -218,6 +229,14 @@ private:
         if (closeN > 0)
             cv::morphologyEx(looseMask_, looseMask_, cv::MORPH_CLOSE, closeKernel_, cv::Point(-1, -1), closeN);
 
+        // Mantem uma mascara no tamanho do frame inteiro para getMask()
+        if (fullMask_.size() != bgr.size() || fullMask_.type() != CV_8UC1) {
+            fullMask_ = cv::Mat::zeros(bgr.size(), CV_8UC1);
+        } else {
+            fullMask_.setTo(0);
+        }
+        looseMask_.copyTo(fullMask_(R));
+
         std::vector<std::vector<cv::Point>> contours;
         cv::findContours(looseMask_, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
 
@@ -274,24 +293,24 @@ private:
         return true;
     }
 
-    // Incorpora uma medicao ao filtro alpha-beta.
+    // Incorpora uma medicao ao filtro alpha-beta (sempre no centroide).
     void applyMeasurement(const Measurement& m, const Vec2& pred, double dt) {
-        // Em movimento lento usa a ponta (estavel); em rapido usa o centroide (menos afetado pelo borrao).
-        const double speed = vnorm(vel_);
-        const double w = std::clamp(speed / tune_.tipFadeSpeed, 0.0, 1.0);
         const Vec2 tip{static_cast<double>(m.tip.x), static_cast<double>(m.tip.y)};
-        const Vec2 meas = (1.0 - w) * tip + w * m.centroid;
+        const Vec2 rawOffset = tip - m.centroid;
 
         if (!initialized_) {
-            pos_ = meas;
+            pos_ = m.centroid;
             vel_ = Vec2{};
+            tipOffset_ = rawOffset;
             initialized_ = true;
         } else {
-            const Vec2 r = meas - pred;
+            const Vec2 r = m.centroid - pred;
             pos_ = pred + tune_.alpha * r;
             vel_ = vel_ + (tune_.beta / dt) * r;
             const double s = vnorm(vel_);
             if (s > tune_.maxSpeed) vel_ = (tune_.maxSpeed / s) * vel_;
+            // Suaviza o deslocamento da ponta separadamente sem afetar a velocidade.
+            tipOffset_ = (1.0 - tune_.alpha) * tipOffset_ + tune_.alpha * rawOffset;
         }
 
         detected_ = true;
@@ -309,9 +328,7 @@ private:
         vel_ = tune_.coastDamping * vel_;
         ++coast_;
         if (coast_ > static_cast<int>(tune_.maxCoast)) {
-            initialized_ = false;
-            coast_ = 0;
-            vel_ = Vec2{};
+            resetFilterState();
         }
     }
 
@@ -374,6 +391,29 @@ public:
         } else {
             onMiss(pred);
         }
+    }
+
+    // Gera a mascara frouxa do frame inteiro (usada no preview da tela de calibracao).
+    void computeFullMask(const cv::Mat& bgrFrame, cv::Mat& outMask) const {
+        if (bgrFrame.empty()) {
+            outMask.release();
+            return;
+        }
+        cv::Mat blurred, hsv;
+        const int k = std::max(1, static_cast<int>(std::lround(tune_.blurK)) | 1);
+        cv::GaussianBlur(bgrFrame, blurred, cv::Size(k, k), 0);
+        cv::cvtColor(blurred, hsv, cv::COLOR_BGR2HSV);
+
+        const int sLoose = std::max(0, sMin_ - static_cast<int>(std::lround(tune_.sSlack)));
+        const int vLoose = std::max(0, vMin_ - static_cast<int>(std::lround(tune_.vSlack)));
+        buildMask(hsv, sLoose, vLoose, outMask);
+
+        const int openN = static_cast<int>(std::lround(tune_.openIter));
+        const int closeN = static_cast<int>(std::lround(tune_.closeIter));
+        if (openN > 0)
+            cv::morphologyEx(outMask, outMask, cv::MORPH_OPEN, openKernel_, cv::Point(-1, -1), openN);
+        if (closeN > 0)
+            cv::morphologyEx(outMask, outMask, cv::MORPH_CLOSE, closeKernel_, cv::Point(-1, -1), closeN);
     }
 
     // ---------- Calibracao ----------
@@ -448,6 +488,9 @@ public:
             hSingleMin_ = static_cast<int>(std::clamp(std::lround(hLow), 0L, 180L));
             hSingleMax_ = static_cast<int>(std::clamp(std::lround(hHigh), 0L, 180L));
         }
+
+        // Reseta o filtro para readquirir imediatamente o novo objeto calibrado.
+        resetFilterState();
     }
 
     void resetCalibration() {
@@ -459,10 +502,7 @@ public:
         vMin_ = 80;
         minArea_ = 600.0;
         useSingleHueRange_ = false;
-        initialized_ = false;
-        detected_ = false;
-        coast_ = 0;
-        vel_ = Vec2{};
+        resetFilterState();
     }
 
     bool saveConfig(const std::string& path = "tracker_config.txt") const {
@@ -572,8 +612,8 @@ public:
     Tuning& tuning() { return tune_; }
     const Tuning& tuning() const { return tune_; }
 
-    // Mascara frouxa do ultimo frame processado (para depuracao).
-    const cv::Mat& getMask() const { return looseMask_; }
+    // Mascara frouxa no tamanho do frame inteiro (para depuracao).
+    const cv::Mat& getMask() const { return fullMask_; }
 
     // ---------- Estado ----------
     // Medicao valida neste frame.
@@ -583,9 +623,12 @@ public:
     // Sem medicao neste frame, mas ainda estimando pela velocidade.
     bool isCoasting() const { return initialized_ && coast_ > 0; }
 
-    // Posicao filtrada (ou predita, se estiver em coasting), em pixels.
+    // Posicao filtrada (ponta em movimento lento, centroide em movimento rapido), em pixels.
     cv::Point getPosition() const {
-        return cv::Point(cvRound(pos_.x), cvRound(pos_.y));
+        const double speed = vnorm(vel_);
+        const double w = std::clamp(speed / tune_.tipFadeSpeed, 0.0, 1.0);
+        const Vec2 out = pos_ + (1.0 - w) * tipOffset_;
+        return cv::Point(cvRound(out.x), cvRound(out.y));
     }
     // Velocidade estimada em px/s.
     cv::Point2f getVelocity() const {

@@ -59,10 +59,9 @@ public:
 
             std::string stageId = trim(line.substr(0, prevComma));
             std::string scoreStr = trim(line.substr(prevComma + 1, lastComma - prevComma - 1));
-            std::string rank = trim(line.substr(lastComma + 1));
+            std::string rank = normalizeRank(trim(line.substr(lastComma + 1)));
 
             if (stageId.empty()) continue;
-            if (rank.empty()) rank = "D";
             try {
                 int score = std::max(0, std::stoi(scoreStr));
                 scores_[stageId] = {score, rank};
@@ -88,7 +87,7 @@ public:
     // ou se empatar com rank superior. Retorna true se houve atualizacao.
     bool update(const std::string& stageId, int score, const std::string& rank) {
         int clampedScore = std::max(0, score);
-        std::string safeRank = rank.empty() ? "D" : rank;
+        std::string safeRank = normalizeRank(rank);
 
         auto it = scores_.find(stageId);
         if (it == scores_.end() ||
@@ -125,12 +124,21 @@ private:
         }
     }
 
+    static std::string normalizeRank(std::string rank) {
+        rank = trim(rank);
+        std::transform(rank.begin(), rank.end(), rank.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (rank.empty()) return "D";
+        return rank;
+    }
+
     static int rankPriority(const std::string& rank) {
-        if (rank == "S") return 5;
-        if (rank == "A") return 4;
-        if (rank == "B") return 3;
-        if (rank == "C") return 2;
-        if (rank == "D") return 1;
+        const std::string r = normalizeRank(rank);
+        if (r == "S") return 5;
+        if (r == "A") return 4;
+        if (r == "B") return 3;
+        if (r == "C") return 2;
+        if (r == "D") return 1;
         return 0;
     }
 

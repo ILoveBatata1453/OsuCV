@@ -26,16 +26,17 @@ public:
 
     // Controle dinamico de musica
     // Carrega uma nova musica, descarregando a anterior com ma_sound_uninit (sem vazar recursos).
-    // loop = true tocacao em loop infinito; loop = false tocacao unica.
+    // loop = true toca em loop infinito; loop = false toca uma vez.
     bool loadMusic(const std::string& path, bool loop);
 
-    void playMusic();      // inicia/retorna a tocacao (respeita cursor atual se pausado)
+    void playMusic();      // inicia/retoma a reproducao (respeita cursor atual se pausado)
     void pauseMusic();     // pausa preservando a posicao do cursor
     void resumeMusic();    // retoma a partir do cursor atual
     void stopMusic();      // para e retorna o cursor ao inicio (seek 0)
 
-    double getMusicTimeMs() const;  // posicao atual da musica em milissegundos
-    bool isMusicFinished() const;   // true se a musica chegou ao fim (nao-looping)
+    double getMusicTimeMs() const;      // posicao atual da musica em milissegundos
+    double getMusicDurationMs() const;  // duracao total da musica em milissegundos (0 se indisponivel)
+    bool isMusicFinished() const;       // true se a musica chegou ao fim (nao-looping)
 
     // Move o cursor da musica para o tempo (em segundos) informado.
     void seekMusic(double seconds);
