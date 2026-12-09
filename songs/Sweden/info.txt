@@ -1,0 +1,4 @@
+title=Sweden
+artist=C418
+dificuldade=Facil
+mp4=true

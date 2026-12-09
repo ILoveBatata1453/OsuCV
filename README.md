@@ -7,7 +7,7 @@ Jogo de ritmo inspirado em *osu!* feito em C++ (OpenCV + miniaudio) com rastream
 * Compilador **C++17** (`g++` ou `MSVC`)
 * **OpenCV 4** ou **OpenCV 5**
 * **miniaudio** (arquivo `miniaudio.h` incluso no repositório)
-* **bolha.mp3** — efeito sonoro de acerto (deve estar ao lado do executável)
+
 * **background.mp3** — música de fundo opcional (tutorial e menus)
 * Webcam e um objeto vermelho
 * Pasta `songs/` com as fases (opcional — necessária para jogar fases)
@@ -141,7 +141,7 @@ O jogo agora possui uma máquina de estados completa com os seguintes estados:
 
 ### 🔊 Áudio
 
-* **Som de acerto (`bolha.mp3`):** toca sempre que você acerta um alvo. Obrigatório.
+
 * **Música de fundo (`background.mp3`):** toca em loop nos menus e no tutorial. Opcional.
 * **Música da fase (`songs/<id>/audio.mp3`):** tocada durante as fases, não faz loop.
 * Pressione `M` a qualquer momento para pausar ou retomar a música.
@@ -155,9 +155,10 @@ Para adicionar uma nova fase, crie uma subpasta dentro de `songs/` com os seguin
 ```
 songs/
 └── <id_da_fase>/
-    ├── audio.mp3      # Música da fase (obrigatório)
-    ├── info.txt       # Metadados da fase
-    └── beatmap.csv    # Batidas da fase (opcional — pode ser criado pelo gravador)
+    ├── audio.mp3         # Música da fase (obrigatório)
+    ├── background.mp4    # Vídeo de fundo em repeat (opcional, exige mp4=true no info.txt)
+    ├── info.txt          # Metadados da fase
+    └── beatmap.csv       # Batidas da fase (opcional — pode ser criado pelo gravador)
 ```
 
 ### info.txt (formato chave=valor)
@@ -166,7 +167,10 @@ songs/
 title=Nome da Musica
 artist=Artista
 dificuldade=Medio
+mp4=true
 ```
+
+* `mp4=true` — ativa o vídeo de fundo na fase. Quando definido, o jogo procura por `songs/<id>/background.mp4` e o exibe em repeat (loop infinito) no fundo da fase, ocultando a imagem da webcam. A webcam continua sendo usada apenas para o rastreamento do objeto vermelho. Se o arquivo não existir ou o OpenCV não conseguir abri-lo, o fundo volta a ser a webcam normalmente.
 
 ### beatmap.csv
 
@@ -247,7 +251,7 @@ OsuCV/
 ├── ScoreManager.hpp      # Gerenciador de recordes (scores.csv)
 ├── miniaudio.cpp         # Implementacao embarcada do miniaudio
 ├── miniaudio.h           # Biblioteca miniaudio oficial
-├── bolha.mp3             # Efeito sonoro de acerto
+
 ├── background.mp3        # Musica de fundo (opcional)
 ├── scores.csv            # Recordes salvos (gerado automaticamente)
 ├── compile.bat           # Script de compilacao para Windows

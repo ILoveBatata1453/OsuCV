@@ -244,6 +244,15 @@ void SoundManager::stopMusic() {
     impl.musicPlaying = false;
 }
 
+void SoundManager::seekMusic(double seconds) {
+    if (!impl_) return;
+    auto& impl = *impl_;
+    if (!impl.musicLoaded) return;
+    ma_uint32 sampleRate = ma_engine_get_sample_rate(&impl.engine);
+    ma_uint64 frame = static_cast<ma_uint64>(std::max(0.0, seconds) * static_cast<double>(sampleRate));
+    ma_sound_seek_to_pcm_frame(&impl.music, frame);
+}
+
 double SoundManager::getMusicTimeMs() const {
     if (!impl_) return 0.0;
     auto& impl = *impl_;

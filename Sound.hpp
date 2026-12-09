@@ -17,8 +17,8 @@ public:
     SoundManager(SoundManager&&) = default;
     SoundManager& operator=(SoundManager&&) = default;
 
-    // Inicializa o engine de audio e carrega som de acerto (bolha.mp3) + musica de fundo.
-    bool init(const std::string& popFile = "bolha.mp3", const std::string& bgmFile = "background.mp3");
+    // Inicializa o engine de audio e carrega musica de fundo.
+    bool init(const std::string& popFile = "", const std::string& bgmFile = "background.mp3");
     void shutdown();
 
     // Efeitos sonoros
@@ -36,6 +36,9 @@ public:
 
     double getMusicTimeMs() const;  // posicao atual da musica em milissegundos
     bool isMusicFinished() const;   // true se a musica chegou ao fim (nao-looping)
+
+    // Move o cursor da musica para o tempo (em segundos) informado.
+    void seekMusic(double seconds);
 
     // Toggle de mudo/musica (tecla M) - nao quebra sincronia.
     void toggleBackground();

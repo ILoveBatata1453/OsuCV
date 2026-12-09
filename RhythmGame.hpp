@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <cctype>
+#include <utility>
 
 #include "Target.hpp"
 #include "RedTracker.hpp"
@@ -29,6 +30,9 @@ struct BeatmapNote {
     int x = 0;
     int y = 0;
     int duracaoMs = 0;
+    bool slider = false;
+    int fimMs = 0;
+    std::vector<std::pair<int, int>> caminho;  // pontos do slider (x,y), o primeiro e a cabeca
 };
 
 struct StageInfo {
@@ -39,6 +43,7 @@ struct StageInfo {
     std::vector<BeatmapNote> notes;
     int bestScore = 0;
     std::string bestRank = "D";
+    bool useStageBgVideo = false;
 };
 
 class RhythmGame {
@@ -69,13 +74,17 @@ private:
     static constexpr int kMissPenalty = 25;
     static constexpr int kStageSelectVisibleRows = 6;
     static constexpr int kRecorderMaxDurationMs = 3000;
+    static constexpr int kRecorderGridSnap = 40;   // snap de coordenadas em pixels (resolucao 1280x720)
+    static constexpr int kRecorderNoteRadius = 22; // raio em pixels para detecção de clique na nota
 
     // ================= Recursos =================
     cv::VideoCapture cap_;
+    cv::VideoCapture bgVideo_;
     std::string windowName_;
     int frameWidth_;
     int frameHeight_;
     int tutorialTargetCount_;
+    bool bgVideoActive_ = false;
 
     RedTracker tracker_;
     SoundManager sound_;
@@ -123,6 +132,13 @@ private:
     std::string recorderNotice_;
     std::chrono::steady_clock::time_point recorderNoticeTime_{};
     bool recorderNoticeVisible_ = false;
+    int recorderSelectedNote_ = -1;    // indice da nota selecionada (-1 = nenhuma)
+    bool recorderGridSnap_ = true;     // snap de grade ativo (tecla G)
+    bool recorderDragging_ = false;    // esta arrastando uma nota?
+    cv::Point recorderDragStart_{0, 0}; // posicao inicial do arrasto
+    bool recorderSliderMode_ = false;                 // modo de criacao de slider (tecla T)
+    std::vector<cv::Point> recorderSliderPath_;       // pontos do slider em edicao (coordenadas 1280x720)
+    int recorderSliderStartMs_ = 0;                   // instante da cabeca do slider em edicao
 
     // ================= UI de calibracao =================
     struct CalSlider {
@@ -188,6 +204,45 @@ private:
     std::chrono::steady_clock::time_point countdownStart_{};
     int countdownSeconds_ = 3;
     bool countdownFromPause_ = false;
+
+    // ----- Julgamento por timing -----
+    static constexpr double kPerfectWindowMs  = 45.0;   // |desvio| <= 45 ms
+    static constexpr double kGreatWindowMs    = 90.0;   // |desvio| <= 90 ms
+    static constexpr double kJudgeFlashMs     = 600.0;  // duracao do texto flutuante
+    static constexpr double kTimingBarRangeMs = 150.0;  // alcance da barra de timing
+    static constexpr double kTimingBarTickMs  = 1500.0; // tempo que o tick fica visivel
+    static constexpr int kOffsetStepMs  = 5;
+    static constexpr int kOffsetLimitMs = 500;
+    static constexpr double kSliderFollowFactor = 1.6;  // raio de seguimento = raio do alvo x fator
+    static constexpr double kPreviewMs = 2000.0;        // previa: alvo visivel (cinza) antes da aproximacao
+    static constexpr double kSliderHoldRatio = 0.6;     // fracao minima do slider seguida para acertar
+    static constexpr const char* kSettingsPath = "settings.txt";
+
+    enum class Judgement { PERFECT, GREAT, GOOD };
+
+    int perfectCount_ = 0;
+    int greatCount_ = 0;
+    int goodCount_ = 0;
+
+    // ----- Offset de latencia -----
+    int globalOffsetMs_ = 0;
+
+    // ----- Feedback visual -----
+    double lastHitDeltaMs_ = 0.0;
+    bool hasLastHitDelta_ = false;
+    std::chrono::steady_clock::time_point lastHitDeltaTime_{};
+
+    struct JudgeFlash {
+        std::string text;
+        cv::Point pos;
+        cv::Scalar color;
+        std::chrono::steady_clock::time_point time;
+    };
+    std::vector<JudgeFlash> judgeFlashes_;
+
+    std::string offsetNotice_;
+    std::chrono::steady_clock::time_point offsetNoticeTime_{};
+    bool offsetNoticeVisible_ = false;
 
     // ================= Helpers de input (multiplataforma) =================
     static bool isUpKey(int key) {
@@ -326,7 +381,7 @@ private:
 
     void playStagePreview(const StageInfo& stage) {
         menuBgmActive_ = false;
-        fs::path audioPath = fs::path("songs") / stage.id / "audio.mp3";
+        fs::path audioPath = resolveSongsDir() / stage.id / "audio.mp3";
         if (sound_.loadMusic(audioPath.string(), false)) {
             sound_.playMusic();
             stagePreviewPlaying_ = true;
@@ -340,6 +395,13 @@ private:
             sound_.stopMusic();
             stagePreviewPlaying_ = false;
         }
+    }
+
+    void releaseBgVideo() {
+        if (bgVideo_.isOpened()) {
+            bgVideo_.release();
+        }
+        bgVideoActive_ = false;
     }
 
     // ================= Fase / Beatmap =================
@@ -375,9 +437,35 @@ private:
             if (key == "title" || key == "titulo") stage.title = val;
             else if (key == "artist" || key == "artista") stage.artist = val;
             else if (key == "difficulty" || key == "dificuldade") stage.difficulty = val;
+            else if (key == "mp4") stage.useStageBgVideo = (val == "true" || val == "1");
         }
     }
 
+    static std::vector<std::string> splitCsvLine(const std::string& line) {
+        std::vector<std::string> cols;
+        std::stringstream ss(line);
+        std::string item;
+        while (std::getline(ss, item, ',')) cols.push_back(trim(item));
+        return cols;
+    }
+
+    static std::vector<std::pair<int, int>> parseSliderPath(const std::string& text) {
+        std::vector<std::pair<int, int>> pts;
+        std::stringstream ss(text);
+        std::string pair;
+        while (std::getline(ss, pair, ';')) {
+            size_t colon = pair.find(':');
+            if (colon == std::string::npos) continue;
+            try {
+                pts.emplace_back(std::stoi(trim(pair.substr(0, colon))),
+                                 std::stoi(trim(pair.substr(colon + 1))));
+            } catch (...) {}
+        }
+        return pts;
+    }
+
+    // Formato: tempo_ms,x,y,duracao_ms[,tipo,fim_ms,caminho]
+    // tipo = circle (padrao) ou slider. caminho = "x:y;x:y;..." (primeiro ponto = cabeca).
     void parseBeatmapCsv(const fs::path& path, std::vector<BeatmapNote>& out) {
         out.clear();
         std::ifstream file(path);
@@ -399,30 +487,53 @@ private:
                     continue;
                 }
             }
-            std::stringstream ss(line);
-            std::string t, x, y, d;
-            if (std::getline(ss, t, ',') && std::getline(ss, x, ',') &&
-                std::getline(ss, y, ',') && std::getline(ss, d)) {
-                try {
-                    BeatmapNote note;
-                    note.tempoMs = std::stoi(trim(t));
-                    note.x = std::stoi(trim(x));
-                    note.y = std::stoi(trim(y));
-                    note.duracaoMs = std::stoi(trim(d));
-                    if (note.tempoMs >= 0 && note.duracaoMs > 0) {
-                        out.push_back(note);
-                    }
-                } catch (...) { }
-            }
+            const auto cols = splitCsvLine(line);
+            if (cols.size() < 4) continue;
+            try {
+                BeatmapNote note;
+                note.tempoMs = std::stoi(cols[0]);
+                note.x = std::stoi(cols[1]);
+                note.y = std::stoi(cols[2]);
+                note.duracaoMs = std::stoi(cols[3]);
+                if (cols.size() >= 7 && toLower(cols[4]) == "slider") {
+                    note.fimMs = std::stoi(cols[5]);
+                    note.caminho = parseSliderPath(cols[6]);
+                    note.slider = note.caminho.size() >= 2 && note.fimMs > note.tempoMs;
+                }
+                if (note.tempoMs >= 0 && note.duracaoMs > 0) {
+                    out.push_back(note);
+                }
+            } catch (...) { }
         }
         std::sort(out.begin(), out.end(),
                   [](const BeatmapNote& a, const BeatmapNote& b) { return a.tempoMs < b.tempoMs; });
     }
 
+    fs::path resolveSongsDir() const {
+        std::error_code ec;
+        // 1) Diretorio atual
+        fs::path current = fs::current_path(ec);
+        if (!ec) {
+            fs::path candidate = current / "songs";
+            if (fs::exists(candidate, ec) && !ec && fs::is_directory(candidate, ec) && !ec) {
+                return candidate;
+            }
+        }
+        // 2) Diretorio pai do atual
+        if (!ec) {
+            fs::path parentCandidate = current.parent_path() / "songs";
+            if (fs::exists(parentCandidate, ec) && !ec && fs::is_directory(parentCandidate, ec) && !ec) {
+                return parentCandidate;
+            }
+        }
+        // 3) Caminho relativo direto (fallback)
+        return "songs";
+    }
+
     void loadStages() {
         stages_.clear();
         std::error_code ec;
-        fs::path songsDir = "songs";
+        fs::path songsDir = resolveSongsDir();
         if (!fs::exists(songsDir, ec) || ec || !fs::is_directory(songsDir, ec) || ec) {
             stageSelectSelected_ = 0;
             return;
@@ -463,6 +574,7 @@ private:
     }
 
     void enterStageSelect(const std::string& preferredStageId = "") {
+        releaseBgVideo();
         gameState_ = GameState::STAGE_SELECT;
         stageSelectNoticeVisible_ = false;
         if (stages_.empty()) {
@@ -557,6 +669,14 @@ private:
                              mapBeatmapX(notes[i].x),
                              mapBeatmapY(notes[i].y),
                              notes[i].duracaoMs);
+            if (notes[i].slider) {
+                std::vector<cv::Point> screenPath;
+                screenPath.reserve(notes[i].caminho.size());
+                for (const auto& p : notes[i].caminho) {
+                    screenPath.emplace_back(mapBeatmapX(p.first), mapBeatmapY(p.second));
+                }
+                t.setSliderData(screenPath, notes[i].fimMs);
+            }
             targets_.push_back(std::move(t));
         }
     }
@@ -564,45 +684,271 @@ private:
     // ================= Atualizacao de alvos de fase (beatmap) =================
     void activateStageTargets(double currentTimeMs) {
         for (auto& target : targets_) {
-            if (target.isCompleted()) continue;
-            int appearTime = target.getTempoMs() - target.getDuracaoMs();
+            if (target.isCompleted() || target.isHeadHit()) continue;
+            int appearTime = target.getTempoMs() - target.getDuracaoMs() - static_cast<int>(kPreviewMs);
             if (currentTimeMs >= appearTime && currentTimeMs <= target.getTempoMs() + kStageLateWindowMs) {
                 target.setVisible(true);
             }
         }
     }
 
-    void checkStageHits(double currentTimeMs) {
+    Judgement classifyDelta(double deltaMs) const {
+        const double a = std::abs(deltaMs);
+        if (a <= kPerfectWindowMs) return Judgement::PERFECT;
+        if (a <= kGreatWindowMs) return Judgement::GREAT;
+        return Judgement::GOOD;
+    }
+
+    static double judgementWeight(Judgement j) {
+        switch (j) {
+            case Judgement::PERFECT: return 1.0;
+            case Judgement::GREAT:   return 0.7;
+            default:                 return 0.4;
+        }
+    }
+
+    void addJudgeFlash(const std::string& text, const cv::Point& pos, const cv::Scalar& color) {
+        judgeFlashes_.push_back({text, pos, color, std::chrono::steady_clock::now()});
+    }
+
+    void registerStageHit(Target& target, double deltaMs) {
+        const Judgement j = classifyDelta(deltaMs);
+
+        target.markHit();
+        ++combo_;
+        maxCombo_ = std::max(maxCombo_, combo_);
+        score_ += static_cast<int>(std::lround(scoreForCombo(combo_) * judgementWeight(j)));
+        hits_++;
+
+        std::string label;
+        cv::Scalar color;
+        switch (j) {
+            case Judgement::PERFECT:
+                label = "PERFECT"; color = cv::Scalar(0, 255, 255); perfectCount_++; break;
+            case Judgement::GREAT:
+                label = "GREAT";   color = cv::Scalar(80, 255, 80);  greatCount_++;   break;
+            default:
+                label = "GOOD";    color = cv::Scalar(255, 180, 60); goodCount_++;    break;
+        }
+
+        lastHitDeltaMs_ = deltaMs;
+        hasLastHitDelta_ = true;
+        lastHitDeltaTime_ = std::chrono::steady_clock::now();
+
+        addJudgeFlash(label, target.getCenter(), color);
+        sound_.playPop();
+        std::cout << label << " (" << std::lround(deltaMs) << " ms) Pontuacao: " << score_
+                  << " Combo: " << combo_ << std::endl;
+    }
+
+    void registerMiss(Target& target) {
+        target.markMissed();
+        misses_++;
+        combo_ = 0;
+        score_ = std::max(0, score_ - kMissPenalty);
+        addJudgeFlash("MISS", target.getCenter(), cv::Scalar(60, 60, 255));
+        std::cout << "Miss! Pontuacao: " << score_ << " Erros: " << misses_ << std::endl;
+    }
+
+    void adjustOffset(int delta) {
+        globalOffsetMs_ = std::clamp(globalOffsetMs_ + delta, -kOffsetLimitMs, kOffsetLimitMs);
+        saveSettings();
+        offsetNotice_ = "Offset: " + std::string(globalOffsetMs_ > 0 ? "+" : "") +
+                        std::to_string(globalOffsetMs_) + " ms";
+        offsetNoticeTime_ = std::chrono::steady_clock::now();
+        offsetNoticeVisible_ = true;
+    }
+
+    void loadSettings() {
+        std::ifstream file(kSettingsPath);
+        if (!file.is_open()) return;
+        std::string line;
+        while (std::getline(file, line)) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            if (trim(line.substr(0, eq)) != "offset_ms") continue;
+            try {
+                globalOffsetMs_ = std::clamp(std::stoi(trim(line.substr(eq + 1))),
+                                             -kOffsetLimitMs, kOffsetLimitMs);
+            } catch (...) {}
+        }
+    }
+
+    void saveSettings() const {
+        std::ofstream file(kSettingsPath, std::ios::trunc);
+        if (!file.is_open()) return;
+        file << "offset_ms=" << globalOffsetMs_ << "\n";
+    }
+
+    // Texto que sobe e some: MISS, PERFECT, GREAT e GOOD.
+    void renderJudgeFlashes(cv::Mat& frame) {
+        const auto now = std::chrono::steady_clock::now();
+        auto elapsedMs = [&](const std::chrono::steady_clock::time_point& t) {
+            return std::chrono::duration<double, std::milli>(now - t).count();
+        };
+
+        judgeFlashes_.erase(
+            std::remove_if(judgeFlashes_.begin(), judgeFlashes_.end(),
+                           [&](const JudgeFlash& f) { return elapsedMs(f.time) > kJudgeFlashMs; }),
+            judgeFlashes_.end());
+
+        for (const auto& f : judgeFlashes_) {
+            const double t = elapsedMs(f.time) / kJudgeFlashMs;
+            const double fade = std::clamp(1.0 - t, 0.0, 1.0);
+            const int rise = static_cast<int>(std::lround(t * 40.0));
+
+            int baseline = 0;
+            cv::Size ts = cv::getTextSize(f.text, cv::FONT_HERSHEY_SIMPLEX, 0.8, 2, &baseline);
+            cv::Point org(f.pos.x - ts.width / 2, f.pos.y - rise);
+            cv::Scalar faded(f.color[0] * fade, f.color[1] * fade, f.color[2] * fade);
+
+            cv::putText(frame, f.text, org, cv::FONT_HERSHEY_SIMPLEX, 0.8,
+                        cv::Scalar(20, 20, 25), 4, cv::LINE_AA);
+            cv::putText(frame, f.text, org, cv::FONT_HERSHEY_SIMPLEX, 0.8,
+                        faded, 2, cv::LINE_AA);
+        }
+    }
+
+    // Barra de timing: zona central Perfect, tick do ultimo acerto (cedo a esquerda, tarde a direita).
+    void renderTimingBar(cv::Mat& frame) const {
+        const int halfW = 120;
+        const int barH = 8;
+        const int cx = frame.cols / 2;
+        const int y = frame.rows - 60;
+        const double range = kTimingBarRangeMs;
+
+        cv::rectangle(frame, cv::Rect(cx - halfW, y, halfW * 2, barH),
+                      cv::Scalar(40, 40, 50), -1, cv::LINE_AA);
+
+        const int perfectHalf = static_cast<int>(std::lround(kPerfectWindowMs / range * halfW));
+        cv::rectangle(frame, cv::Rect(cx - perfectHalf, y, perfectHalf * 2, barH),
+                      cv::Scalar(60, 140, 60), -1, cv::LINE_AA);
+
+        cv::rectangle(frame, cv::Rect(cx - halfW, y, halfW * 2, barH),
+                      cv::Scalar(120, 120, 130), 1, cv::LINE_AA);
+        cv::line(frame, cv::Point(cx, y - 4), cv::Point(cx, y + barH + 4),
+                 cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+
+        const auto now = std::chrono::steady_clock::now();
+        const double ageMs = std::chrono::duration<double, std::milli>(now - lastHitDeltaTime_).count();
+        if (hasLastHitDelta_ && ageMs < kTimingBarTickMs) {
+            const double clamped = std::clamp(lastHitDeltaMs_, -range, range);
+            const int tx = cx + static_cast<int>(std::lround(clamped / range * halfW));
+            cv::line(frame, cv::Point(tx, y - 2), cv::Point(tx, y + barH + 2),
+                     cv::Scalar(0, 255, 255), 3, cv::LINE_AA);
+        }
+
+        cv::putText(frame, "Cedo", cv::Point(cx - halfW, y + barH + 18),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
+        cv::putText(frame, "Tarde", cv::Point(cx + halfW - 40, y + barH + 18),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(180, 180, 180), 1, cv::LINE_AA);
+    }
+
+    // Conta o julgamento no placar de Perfect/Great/Good e devolve o texto e a cor.
+    void countJudgement(Judgement j, std::string& label, cv::Scalar& color) {
+        switch (j) {
+            case Judgement::PERFECT:
+                label = "PERFECT"; color = cv::Scalar(0, 255, 255); perfectCount_++; break;
+            case Judgement::GREAT:
+                label = "GREAT";   color = cv::Scalar(80, 255, 80);  greatCount_++;   break;
+            default:
+                label = "GOOD";    color = cv::Scalar(255, 180, 60); goodCount_++;    break;
+        }
+    }
+
+    void checkStageHits(double inputTimeMs) {
         if (!tracker_.isDetected()) return;
         const cv::Point pointer = tracker_.getPosition();
 
         for (auto& target : targets_) {
-            if (target.isCompleted() || !target.isVisible()) continue;
+            if (target.isCompleted() || !target.isVisible() || target.isHeadHit()) continue;
 
-            double earlyStart = target.getTempoMs() - target.getDuracaoMs() * hitWindowRatio_;
-            double lateEnd = target.getTempoMs() + kStageLateWindowMs;
+            const double earlyStart = target.getTempoMs() - target.getDuracaoMs() * hitWindowRatio_;
+            const double lateEnd = target.getTempoMs() + kStageLateWindowMs;
+            if (inputTimeMs < earlyStart || inputTimeMs > lateEnd) continue;
+            if (!target.contains(pointer)) continue;
 
-            if (currentTimeMs >= earlyStart && currentTimeMs <= lateEnd && target.contains(pointer)) {
-                target.markHit();
-                score_ += scoreForCombo(++combo_);
-                maxCombo_ = std::max(maxCombo_, combo_);
-                hits_++;
-                sound_.playPop();
-                std::cout << "Acerto na fase! Pontuacao: " << score_ << " Combo: " << combo_ << std::endl;
-                break;
+            const double delta = inputTimeMs - target.getTempoMs();
+            if (target.isSlider()) {
+                registerSliderHead(target, delta);
+            } else {
+                registerStageHit(target, delta);
+            }
+            break;
+        }
+    }
+
+    // Cabeca do slider acertada: julgamento imediato, pontuacao so ao concluir o slider.
+    void registerSliderHead(Target& target, double deltaMs) {
+        const Judgement j = classifyDelta(deltaMs);
+        std::string label;
+        cv::Scalar color;
+        countJudgement(j, label, color);
+
+        target.markHeadHit(deltaMs);
+
+        lastHitDeltaMs_ = deltaMs;
+        hasLastHitDelta_ = true;
+        lastHitDeltaTime_ = std::chrono::steady_clock::now();
+
+        addJudgeFlash(label, target.getCenter(), color);
+        sound_.playPop();
+        std::cout << "Slider - cabeca " << label << " (" << std::lround(deltaMs) << " ms)" << std::endl;
+    }
+
+    // Slider seguido ate o fim com holdRatio suficiente.
+    void registerSliderComplete(Target& target) {
+        const Judgement j = classifyDelta(target.getHeadDeltaMs());
+        target.markHit();
+        ++combo_;
+        maxCombo_ = std::max(maxCombo_, combo_);
+        score_ += static_cast<int>(std::lround(scoreForCombo(combo_) * judgementWeight(j)));
+        hits_++;
+
+        addJudgeFlash("SLIDER", target.pointAt(1.0), cv::Scalar(255, 200, 80));
+        sound_.playPop();
+        std::cout << "Slider completo! Pontuacao: " << score_ << " Combo: " << combo_ << std::endl;
+    }
+
+    void finishSlider(Target& target) {
+        const double total = static_cast<double>(target.getSliderEndMs() - target.getTempoMs());
+        const double ratio = (total > 0.0) ? target.getHeldMs() / total : 0.0;
+        if (ratio >= kSliderHoldRatio) {
+            registerSliderComplete(target);
+        } else {
+            std::cout << "Slider quebrado (" << std::lround(ratio * 100.0) << "% seguido)" << std::endl;
+            registerMiss(target);
+        }
+    }
+
+    // Verifica, a cada frame, se o objeto vermelho esta seguindo a bolinha dos sliders ativos.
+    void updateSliders(double inputTimeMs, double dt) {
+        const bool pointerValid = tracker_.isDetected();
+        const cv::Point pointer = tracker_.getPosition();
+
+        for (auto& target : targets_) {
+            if (!target.isSlider() || !target.isHeadHit() || target.isCompleted()) continue;
+
+            const double progress = target.progressAt(inputTimeMs);
+            const cv::Point ball = target.pointAt(progress);
+            const double followRadius = target.getRadius() * kSliderFollowFactor;
+            const bool holding = pointerValid && cv::norm(pointer - ball) <= followRadius;
+
+            target.setHolding(holding);
+            if (holding && progress > 0.0 && progress < 1.0) {
+                target.addHeldMs(std::clamp(dt, 0.0, 0.1) * 1000.0);
+            }
+            if (inputTimeMs >= target.getSliderEndMs()) {
+                finishSlider(target);
             }
         }
     }
 
-    void expireStageTargets(double currentTimeMs) {
+    void expireStageTargets(double inputTimeMs) {
         for (auto& target : targets_) {
-            if (target.isCompleted()) continue;
-            if (currentTimeMs > target.getTempoMs() + kStageLateWindowMs) {
-                target.markMissed();
-                misses_++;
-                combo_ = 0;
-                score_ = std::max(0, score_ - kMissPenalty);
-                std::cout << "Miss! Pontuacao: " << score_ << " Erros: " << misses_ << std::endl;
+            if (target.isCompleted() || target.isHeadHit()) continue;
+            if (inputTimeMs > target.getTempoMs() + kStageLateWindowMs) {
+                registerMiss(target);
             }
         }
     }
@@ -629,9 +975,12 @@ private:
             return;
         }
 
-        fs::path audioPath = fs::path("songs") / stage.id / "audio.mp3";
+        fs::path audioPath = resolveSongsDir() / stage.id / "audio.mp3";
         stopStagePreview();
         menuBgmActive_ = false;
+
+        // Libera vídeo de fundo de uma fase anterior
+        releaseBgVideo();
 
         if (!sound_.loadMusic(audioPath.string(), false)) {
             std::cerr << "[Erro] Nao foi possivel carregar o audio da fase: " << audioPath << std::endl;
@@ -639,6 +988,21 @@ private:
             stageSelectNoticeTime_ = std::chrono::steady_clock::now();
             stageSelectNoticeVisible_ = true;
             return;
+        }
+
+        // Carrega vídeo de fundo se a fase solicitar (MP4 = true no info.txt)
+        if (stage.useStageBgVideo) {
+            fs::path bgVideoPath = resolveSongsDir() / stage.id / "background.mp4";
+            std::cout << "[BgVideo] useStageBgVideo=true, tentando abrir: " << bgVideoPath << std::endl;
+            if (bgVideo_.open(bgVideoPath.string())) {
+                bgVideoActive_ = true;
+                std::cout << "[BgVideo] Vídeo de fundo carregado com sucesso: " << bgVideoPath << std::endl;
+            } else {
+                std::cerr << "[BgVideo] Falha ao abrir o vídeo: " << bgVideoPath << std::endl;
+                bgVideoActive_ = false;
+            }
+        } else {
+            std::cout << "[BgVideo] useStageBgVideo=false (mp4 não está 'true' no info.txt)" << std::endl;
         }
 
         gameMode_ = GameMode::STAGE;
@@ -658,12 +1022,19 @@ private:
         lastStageTimeMs_ = 0.0;
         stageEndGraceActive_ = false;
         stageEndGraceElapsedMs_ = 0.0;
+        perfectCount_ = 0;
+        greatCount_ = 0;
+        goodCount_ = 0;
+        judgeFlashes_.clear();
+        hasLastHitDelta_ = false;
+        offsetNoticeVisible_ = false;
         initStageTargets();
     }
 
     void startTutorial() {
         stopStagePreview();
         menuBgmActive_ = false;
+        releaseBgVideo();
 
         gameMode_ = GameMode::TUTORIAL;
         gameState_ = GameState::COUNTDOWN;
@@ -775,7 +1146,7 @@ public:
             {"Voltar ao Seletor"}
         };
 
-        if (!sound_.init("bolha.mp3", "background.mp3")) {
+        if (!sound_.init("", "background.mp3")) {
             std::cerr << "[Aviso] Jogo iniciando sem audio." << std::endl;
         } else {
             sound_.playMusic();
@@ -785,9 +1156,11 @@ public:
         scoreManager_.load("scores.csv");
         loadStages();
         tracker_.loadConfig("tracker_config.txt");
+        loadSettings();
     }
 
     ~RhythmGame() {
+        releaseBgVideo();
         sound_.shutdown();
         if (cap_.isOpened()) cap_.release();
         cv::destroyAllWindows();
@@ -848,16 +1221,42 @@ public:
             double currentTimeMs = stageEndGraceActive_
                                        ? (lastStageTimeMs_ + stageEndGraceElapsedMs_)
                                        : sound_.getMusicTimeMs();
+            // Trilhas dos sliders ficam por baixo dos alvos; a bolinha do slider fica por cima.
+            for (const auto& target : targets_) {
+                if (target.isSlider() && !target.isCompleted() &&
+                    (target.isVisible() || target.isHeadHit())) {
+                    target.drawTrack(frame);
+                }
+            }
+            for (const auto& target : targets_) {
+                if (target.isSlider() && target.isHeadHit() && !target.isCompleted()) {
+                    target.drawBall(frame, target.progressAt(currentTimeMs));
+                }
+            }
             // Ordem reversa para manter a proxima nota sempre desenhada por cima
             for (auto it = targets_.rbegin(); it != targets_.rend(); ++it) {
                 auto& target = *it;
                 if (target.isCompleted() || !target.isVisible()) continue;
                 int appearTime = target.getTempoMs() - target.getDuracaoMs();
                 double fraction = (currentTimeMs - appearTime) / static_cast<double>(target.getDuracaoMs());
-                if (fraction < 0.0) continue;
+                const bool approaching = fraction >= 0.0;  // ainda em previa quando falso
                 bool inWindow = currentTimeMs >= (target.getTempoMs() - target.getDuracaoMs() * hitWindowRatio_) &&
                                 currentTimeMs <= (target.getTempoMs() + kStageLateWindowMs);
-                target.draw(frame, true, inWindow, std::clamp(fraction, 0.0, 1.0));
+                target.draw(frame, approaching, approaching && inWindow, std::clamp(fraction, 0.0, 1.0));
+            }
+        }
+        if (gameMode_ == GameMode::STAGE) {
+            renderTimingBar(frame);
+            renderJudgeFlashes(frame);
+
+            if (offsetNoticeVisible_) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - offsetNoticeTime_).count();
+                if (ms < 1500.0) {
+                    drawToast(frame, offsetNotice_, frame.cols / 2, 90, cv::Scalar(120, 220, 255));
+                } else {
+                    offsetNoticeVisible_ = false;
+                }
             }
         }
         tracker_.draw(frame);
@@ -913,21 +1312,21 @@ public:
             currentTimeMs = lastStageTimeMs_ + stageEndGraceElapsedMs_;
         }
 
-        activateStageTargets(currentTimeMs);
-        checkStageHits(currentTimeMs);
-        expireStageTargets(currentTimeMs);
+        // Compensacao de latencia: o julgamento usa um instante anterior ao frame atual.
+        // Offset positivo = a webcam atrasa e o jogador e julgado "um pouco antes".
+        const double inputTimeMs = currentTimeMs - globalOffsetMs_;
+
+        activateStageTargets(currentTimeMs);   // visual segue o relogio real da musica
+        checkStageHits(inputTimeMs);
+        updateSliders(inputTimeMs, dt);
+        expireStageTargets(inputTimeMs);
 
         if (stageEndGraceActive_) {
             bool allDone = std::all_of(targets_.begin(), targets_.end(),
                                        [](const Target& t) { return t.isCompleted(); });
             if (allDone || stageEndGraceElapsedMs_ >= kStageLateWindowMs) {
                 for (auto& target : targets_) {
-                    if (!target.isCompleted()) {
-                        target.markMissed();
-                        misses_++;
-                        combo_ = 0;
-                        score_ = std::max(0, score_ - kMissPenalty);
-                    }
+                    if (!target.isCompleted()) registerMiss(target);
                 }
                 showResults();
             }
@@ -935,6 +1334,7 @@ public:
     }
 
     void showResults() {
+        releaseBgVideo();
         gameState_ = GameState::RESULTS;
         resultItems_.clear();
         resultItems_.push_back({"Jogar Novamente"});
@@ -1138,6 +1538,15 @@ public:
                     cv::FONT_HERSHEY_SIMPLEX, statScale, cv::Scalar(80, 255, 80), 2, cv::LINE_AA); cy += step;
         cv::putText(frame, "Erros: " + std::to_string(misses_), cv::Point(leftX, cy),
                     cv::FONT_HERSHEY_SIMPLEX, statScale, cv::Scalar(80, 80, 255), 2, cv::LINE_AA); cy += step;
+        if (gameMode_ == GameMode::STAGE) {
+            cv::putText(frame,
+                        "Perfect: " + std::to_string(perfectCount_) +
+                        "  Great: " + std::to_string(greatCount_) +
+                        "  Good: " + std::to_string(goodCount_),
+                        cv::Point(leftX, cy), cv::FONT_HERSHEY_SIMPLEX, statScale,
+                        cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+            cy += step;
+        }
         cv::putText(frame, "Precisao: " + std::to_string(static_cast<int>(std::lround(accuracy))) + "%",
                     cv::Point(leftX, cy), cv::FONT_HERSHEY_SIMPLEX, statScale,
                     cv::Scalar(255, 255, 255), 2, cv::LINE_AA); cy += step + 8;
@@ -1162,10 +1571,166 @@ public:
     }
 
     // ================= Gravador de Beatmap =================
-    static void onRecorderMouse(int event, int x, int y, int /*flags*/, void* userdata) {
-        if (event != cv::EVENT_LBUTTONDOWN || !userdata) return;
+    static void onRecorderMouse(int event, int x, int y, int flags, void* userdata) {
+        if (!userdata) return;
         RhythmGame* self = static_cast<RhythmGame*>(userdata);
-        self->addRecorderNote(x, y);
+
+        if (event == cv::EVENT_RBUTTONDOWN) {
+            self->finishSliderNote();
+            return;
+        }
+        if (event == cv::EVENT_LBUTTONDOWN && self->recorderSliderMode_) {
+            self->addSliderPoint(x, y);
+            return;
+        }
+
+        if (event == cv::EVENT_LBUTTONDOWN) {
+            int idx = self->findNoteAt(x, y);
+            if (idx >= 0) {
+                self->recorderSelectedNote_ = idx;
+                self->recorderDragging_ = true;
+                self->recorderDragStart_ = cv::Point(x, y);
+            } else {
+                self->recorderSelectedNote_ = -1;
+                self->recorderDragging_ = false;
+                self->addRecorderNote(x, y);
+            }
+        } else if (event == cv::EVENT_LBUTTONUP) {
+            self->recorderDragging_ = false;
+        } else if (event == cv::EVENT_MOUSEMOVE && self->recorderDragging_) {
+            int dx = x - self->recorderDragStart_.x;
+            int dy = y - self->recorderDragStart_.y;
+            self->moveSelectedNote(dx, dy);
+            self->recorderDragStart_ = cv::Point(x, y);
+        }
+    }
+
+    // Encontra o indice da nota mais proxima do ponto (x,y) em coordenadas de tela.
+    int findNoteAt(int x, int y) const {
+        cv::Point pt(toBeatmapX(x), toBeatmapY(y));
+        int bestIdx = -1;
+        double bestDist = static_cast<double>(kRecorderNoteRadius);
+        for (size_t i = 0; i < recorderNotes_.size(); ++i) {
+            cv::Point npt(recorderNotes_[i].x, recorderNotes_[i].y);
+            double dist = cv::norm(pt - npt);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+        return bestIdx;
+    }
+
+    // Move a nota selecionada por (dx, dy) em coordenadas de beatmap (1280x720).
+    void moveSelectedNote(int dx, int dy) {
+        if (recorderSelectedNote_ < 0 || recorderSelectedNote_ >=
+            static_cast<int>(recorderNotes_.size())) return;
+        BeatmapNote& n = recorderNotes_[recorderSelectedNote_];
+        int nx = n.x + dx;
+        int ny = n.y + dy;
+        if (recorderGridSnap_) {
+            nx = ((nx + kRecorderGridSnap / 2) / kRecorderGridSnap) * kRecorderGridSnap;
+            ny = ((ny + kRecorderGridSnap / 2) / kRecorderGridSnap) * kRecorderGridSnap;
+        }
+        const int newX = std::clamp(nx, 0, kBeatmapRefWidth);
+        const int newY = std::clamp(ny, 0, kBeatmapRefHeight);
+        const int appliedDx = newX - n.x;
+        const int appliedDy = newY - n.y;
+        n.x = newX;
+        n.y = newY;
+        for (auto& p : n.caminho) {
+            p.first = std::clamp(p.first + appliedDx, 0, kBeatmapRefWidth);
+            p.second = std::clamp(p.second + appliedDy, 0, kBeatmapRefHeight);
+        }
+    }
+
+    // Deleta a nota selecionada, se houver.
+    void deleteSelectedNote() {
+        if (recorderSelectedNote_ < 0 || recorderSelectedNote_ >=
+            static_cast<int>(recorderNotes_.size())) return;
+        recorderNotes_.erase(recorderNotes_.begin() + recorderSelectedNote_);
+        recorderSelectedNote_ = -1;
+        sound_.playPop();
+    }
+
+    void setRecorderNotice(const std::string& msg) {
+        recorderNotice_ = msg;
+        recorderNoticeTime_ = std::chrono::steady_clock::now();
+        recorderNoticeVisible_ = true;
+    }
+
+    cv::Point snapBeatmapPoint(cv::Point p) const {
+        if (recorderGridSnap_) {
+            p.x = ((p.x + kRecorderGridSnap / 2) / kRecorderGridSnap) * kRecorderGridSnap;
+            p.y = ((p.y + kRecorderGridSnap / 2) / kRecorderGridSnap) * kRecorderGridSnap;
+        }
+        p.x = std::clamp(p.x, 0, kBeatmapRefWidth);
+        p.y = std::clamp(p.y, 0, kBeatmapRefHeight);
+        return p;
+    }
+
+    void toggleSliderMode() {
+        if (recorderSliderMode_) {
+            cancelSliderNote();
+            recorderSliderMode_ = false;
+            setRecorderNotice("Modo slider desligado");
+        } else {
+            recorderSliderMode_ = true;
+            setRecorderNotice("Modo slider: clique esq. para pontos, Enter ou clique dir. fecha");
+        }
+    }
+
+    // Clique esquerdo no modo slider: o primeiro ponto define a cabeca e o instante de inicio.
+    void addSliderPoint(int x, int y) {
+        if (gameState_ != GameState::RECORDER || !recorderActive_ || recorderPaused_) return;
+
+        const cv::Point p = snapBeatmapPoint(cv::Point(toBeatmapX(x), toBeatmapY(y)));
+        if (recorderSliderPath_.empty()) {
+            recorderSliderStartMs_ = std::max(0, static_cast<int>(std::lround(sound_.getMusicTimeMs())));
+        } else if (recorderSliderPath_.back() == p) {
+            return;  // ponto repetido
+        }
+        recorderSliderPath_.push_back(p);
+
+        recorderFlashPos_ = cv::Point(x, y);
+        recorderFlashTime_ = std::chrono::steady_clock::now();
+        recorderHasFlash_ = true;
+    }
+
+    // Fecha o slider: o instante atual da musica vira o fim do slider.
+    void finishSliderNote() {
+        if (!recorderSliderMode_) return;
+        if (recorderSliderPath_.size() < 2) {
+            setRecorderNotice("Slider precisa de pelo menos 2 pontos");
+            return;
+        }
+        const int endMs = std::max(0, static_cast<int>(std::lround(sound_.getMusicTimeMs())));
+        if (endMs <= recorderSliderStartMs_) {
+            setRecorderNotice("Slider muito curto: deixe a musica avancar");
+            return;
+        }
+
+        BeatmapNote note;
+        note.tempoMs = recorderSliderStartMs_;
+        note.x = recorderSliderPath_.front().x;
+        note.y = recorderSliderPath_.front().y;
+        note.duracaoMs = recorderDurationMs_;
+        note.slider = true;
+        note.fimMs = endMs;
+        for (const auto& p : recorderSliderPath_) {
+            note.caminho.emplace_back(p.x, p.y);
+        }
+        recorderNotes_.push_back(note);
+
+        setRecorderNotice("Slider adicionado (" + std::to_string(recorderSliderPath_.size()) + " pontos)");
+        recorderSliderPath_.clear();
+    }
+
+    void cancelSliderNote() {
+        if (!recorderSliderPath_.empty()) {
+            recorderSliderPath_.clear();
+            setRecorderNotice("Slider em edicao cancelado");
+        }
     }
 
     void addRecorderNote(int x, int y) {
@@ -1182,12 +1747,18 @@ public:
         recorderFlashPos_ = cv::Point(x, y);
         recorderFlashTime_ = std::chrono::steady_clock::now();
         recorderHasFlash_ = true;
-
-        sound_.playPop();
     }
 
     void renderRecorder(cv::Mat& frame) {
         int currentMs = static_cast<int>(std::lround(sound_.getMusicTimeMs()));
+
+        // Linha vertical indicando a posicao atual da musica (tempo de reproducao).
+        double seconds = currentMs / 1000.0;
+        double maxDisplaySec = 60.0;
+        int lineX = static_cast<int>((seconds / maxDisplaySec) * frame.cols);
+        lineX = std::clamp(lineX, 0, frame.cols - 1);
+        cv::line(frame, cv::Point(lineX, 140), cv::Point(lineX, frame.rows - 70),
+                 cv::Scalar(255, 255, 0), 2, cv::LINE_AA);
 
         // Exibe apenas as notas recentes para evitar poluicao visual em musicas longas
         const size_t maxVisibleNotes = 12;
@@ -1198,8 +1769,38 @@ public:
             const auto& note = recorderNotes_[i];
             if (currentMs - note.tempoMs > 3000) continue;
             cv::Point pt(mapBeatmapX(note.x), mapBeatmapY(note.y));
-            cv::circle(frame, pt, 22, cv::Scalar(0, 200, 255), 2, cv::LINE_AA);
-            cv::circle(frame, pt, 6, cv::Scalar(0, 200, 255), -1, cv::LINE_AA);
+            if (note.slider && note.caminho.size() >= 2) {
+                std::vector<cv::Point> poly;
+                for (const auto& p : note.caminho) {
+                    poly.emplace_back(mapBeatmapX(p.first), mapBeatmapY(p.second));
+                }
+                cv::polylines(frame, std::vector<std::vector<cv::Point>>{poly}, false,
+                              cv::Scalar(120, 90, 50), 4, cv::LINE_AA);
+            }
+            bool selected = (static_cast<int>(i) == recorderSelectedNote_);
+            cv::Scalar color = selected ? cv::Scalar(0, 255, 255) : cv::Scalar(0, 200, 255);
+            int outerR = selected ? 28 : 22;
+            int innerR = selected ? 8 : 6;
+            int thick = selected ? 3 : 2;
+            cv::circle(frame, pt, outerR, color, thick, cv::LINE_AA);
+            cv::circle(frame, pt, innerR, color, -1, cv::LINE_AA);
+            cv::putText(frame, std::to_string(static_cast<int>(i) + 1),
+                        cv::Point(pt.x - 6, pt.y + 6),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+        }
+
+        if (recorderSliderMode_ && !recorderSliderPath_.empty()) {
+            std::vector<cv::Point> poly;
+            for (const auto& p : recorderSliderPath_) {
+                poly.emplace_back(mapBeatmapX(p.x), mapBeatmapY(p.y));
+            }
+            if (poly.size() >= 2) {
+                cv::polylines(frame, std::vector<std::vector<cv::Point>>{poly}, false,
+                              cv::Scalar(0, 200, 255), 3, cv::LINE_AA);
+            }
+            for (const auto& p : poly) {
+                cv::circle(frame, p, 7, cv::Scalar(0, 200, 255), -1, cv::LINE_AA);
+            }
         }
 
         if (recorderHasFlash_) {
@@ -1213,13 +1814,16 @@ public:
         }
 
         std::string status = recorderPaused_ ? " [PAUSADO]" : "";
+        if (recorderSliderMode_) status += " [SLIDER]";
 
         cv::putText(frame, "GRAVADOR DE BEATMAP" + status, cv::Point(25, 40),
                     cv::FONT_HERSHEY_SIMPLEX, 0.95, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
         cv::putText(frame, "Fase: " + recorderStageId_ + "   Tempo: " + std::to_string(currentMs) + " ms",
                     cv::Point(25, 72), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
         cv::putText(frame, "Duracao: " + std::to_string(recorderDurationMs_) + " ms   Notas: " +
-                    std::to_string(recorderNotes_.size()),
+                    std::to_string(recorderNotes_.size()) +
+                    "   Selecionada: " + (recorderSelectedNote_ >= 0
+                        ? std::to_string(recorderSelectedNote_ + 1) : std::string("-")),
                     cv::Point(25, 102), cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
 
         if (recorderNoticeVisible_) {
@@ -1232,7 +1836,8 @@ public:
             }
         }
 
-        cv::putText(frame, "1/2/3 Duracao | +/- Ajusta | Espaco Pausa | Z/Backspace Desfaz | S Salva | ESC Cancela",
+        cv::putText(frame, "Grid: " + std::string(recorderGridSnap_ ? "ON" : "OFF") +
+                    " (tecla G) | T Slider | 1/2/3 Duracao | +/- Ajusta | Espaco Pausa | Z/Backspace Desfaz | Del/X Deletar | S Salva | ESC Sai + Auto-save",
                     cv::Point(25, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX, 0.52,
                     cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
     }
@@ -1252,9 +1857,19 @@ public:
             std::cerr << "[Recorder] Nao foi possivel salvar " << path << std::endl;
             return false;
         }
-        file << "tempo_ms,x,y,duracao_ms\n";
+        file << "tempo_ms,x,y,duracao_ms,tipo,fim_ms,caminho\n";
         for (const auto& n : recorderNotes_) {
-            file << n.tempoMs << "," << n.x << "," << n.y << "," << n.duracaoMs << "\n";
+            file << n.tempoMs << "," << n.x << "," << n.y << "," << n.duracaoMs;
+            if (n.slider) {
+                file << ",slider," << n.fimMs << ",";
+                for (size_t k = 0; k < n.caminho.size(); ++k) {
+                    if (k > 0) file << ";";
+                    file << n.caminho[k].first << ":" << n.caminho[k].second;
+                }
+            } else {
+                file << ",circle,,";
+            }
+            file << "\n";
         }
         std::cout << "[Recorder] Beatmap salvo em " << path << " (" << recorderNotes_.size() << " notas)" << std::endl;
         loadStages();
@@ -1265,6 +1880,8 @@ public:
         sound_.stopMusic();
         cv::setMouseCallback(windowName_, nullptr, nullptr);
         recorderActive_ = false;
+        recorderSliderMode_ = false;
+        recorderSliderPath_.clear();
         recorderPaused_ = false;
         recorderHasFlash_ = false;
         recorderNoticeVisible_ = false;
@@ -1555,17 +2172,53 @@ public:
             double dt = std::chrono::duration<double>(now - lastFrameTime).count();
             lastFrameTime = now;
 
-            cap_ >> frame;
-            if (frame.empty()) {
+            cv::Mat webcamFrame;
+            cap_ >> webcamFrame;
+            if (webcamFrame.empty()) {
                 throw std::runtime_error("Perda de conexao com a webcam: frame vazio recebido durante o jogo.");
             }
 
-            cv::flip(frame, frame, 1);
+            // O tracker deve receber coordenadas no mesmo espaco do que e exibido.
+            // O comportamento esperado eh "espelho" (movimento natural): quando o usuario
+            // move o objeto para a esquerda, o cursor deve ir para a esquerda.
+            // Como a webcam fica de frente para o usuario, espelhamos o frame para o tracker
+            // em ambos os casos (com ou sem video de fundo).
+            cv::Mat trackerFrame;
+            if (bgVideoActive_) {
+                // Frame exibido: video de fundo (nao espelhado).
+                // Tracker recebe webcam espelhado para movimento natural do usuario.
+                cv::flip(webcamFrame, trackerFrame, 1);
+
+                cv::Mat bgFrame;
+                bgVideo_ >> bgFrame;
+                if (bgFrame.empty()) {
+                    // Loop: reinicia o vídeo do início (repeat infinito)
+                    bgVideo_.set(cv::CAP_PROP_POS_FRAMES, 0);
+                    bgVideo_ >> bgFrame;
+                    if (bgFrame.empty()) {
+                        std::cerr << "[BgVideo] Falha ao fazer loop do vídeo, voltando para webcam." << std::endl;
+                        bgVideoActive_ = false;
+                        cv::flip(webcamFrame, frame, 1);
+                        trackerFrame = frame;
+                    } else {
+                        cv::resize(bgFrame, frame, cv::Size(frameWidth_, frameHeight_));
+                    }
+                } else {
+                    cv::resize(bgFrame, frame, cv::Size(frameWidth_, frameHeight_));
+                }
+            } else {
+                // Sem video: espelha a webcam para exibicao e para o tracker (comportamento original).
+                cv::flip(webcamFrame, frame, 1);
+                trackerFrame = frame;
+            }
+
             if (gameState_ == GameState::CALIBRATION) {
+                // lastCleanFrame_ deve estar no mesmo espaco de coordenadas do que e exibido
+                // (frame espelhado quando sem video, frame do video quando com video).
                 frame.copyTo(lastCleanFrame_);
             }
 
-            tracker_.update(frame);
+            tracker_.update(trackerFrame);
 
             int key = cv::waitKeyEx(1);
 
@@ -1730,6 +2383,11 @@ public:
                         break;
                     }
 
+                    if (gameMode_ == GameMode::STAGE && key != -1) {
+                        if (key == '[') adjustOffset(-kOffsetStepMs);
+                        else if (key == ']') adjustOffset(kOffsetStepMs);
+                    }
+
                     if (gameMode_ == GameMode::TUTORIAL) {
                         updateTutorial(dt);
                     } else {
@@ -1806,6 +2464,8 @@ public:
                                 recorderNotes_.clear();
                                 recorderDurationMs_ = 1000;
                                 recorderActive_ = true;
+                                recorderSliderMode_ = false;
+                                recorderSliderPath_.clear();
                                 recorderPaused_ = false;
                                 recorderHasFlash_ = false;
                                 recorderNoticeVisible_ = false;
@@ -1839,6 +2499,8 @@ public:
                         } else if (key == 'z' || key == 'Z' || isBackspaceKey(key)) {
                             if (!recorderNotes_.empty()) {
                                 recorderNotes_.pop_back();
+                                if (recorderSelectedNote_ >= static_cast<int>(recorderNotes_.size()))
+                                    recorderSelectedNote_ = static_cast<int>(recorderNotes_.size()) - 1;
                                 sound_.playPop();
                             }
                         } else if (key == 's' || key == 'S') {
@@ -1850,18 +2512,54 @@ public:
                                 saveRecorderBeatmap();
                                 stopRecorder(GameState::STAGE_SELECT, recorderStageId_);
                             }
+                        } else if (isBackKey(key) && recorderSliderMode_ && !recorderSliderPath_.empty()) {
+                            cancelSliderNote();
+                        } else if (key == 't' || key == 'T') {
+                            toggleSliderMode();
+                        } else if ((key == 13 || key == 10) && recorderSliderMode_) {
+                            finishSliderNote();
                         } else if (isBackKey(key)) {
+                            // Auto-save ao sair do gravador via ESC.
+                            if (!recorderNotes_.empty()) saveRecorderBeatmap();
                             stopRecorder(GameState::RECORDER_SELECT);
+                        } else if (key == 65361 || key == 65363 || key == 'a' || key == 'A' ||
+                                   key == 'd' || key == 'D' || key == 2424832 || key == 2555904) {
+                            // Navegacao de tempo: setas esquerda/direita ou A/D.
+                            // seta esquerda = 65361 (Linux) / 2424832 (Windows), seta direita = 65363 / 2555904
+                            double seekDelta = 0.0;
+                            if (key == 65361 || key == 2424832 || key == 'a' || key == 'A') seekDelta = -0.5;
+                            else if (key == 65363 || key == 2555904 || key == 'd' || key == 'D') seekDelta = 0.5;
+                            double currentSec = sound_.getMusicTimeMs() / 1000.0;
+                            sound_.seekMusic(currentSec + seekDelta);
+                            recorderSelectedNote_ = -1; // deseleciona ao navegar no tempo
+                        } else if (key == 'g' || key == 'G') {
+                            recorderGridSnap_ = !recorderGridSnap_;
+                        } else if (key == 127 || key == 8 || key == 'x' || key == 'X' || key == 65288) {
+                            // Delete / Backspace / X : deleta nota selecionada, ou ultima se nenhuma selecionada.
+                            if (recorderSelectedNote_ >= 0 &&
+                                recorderSelectedNote_ < static_cast<int>(recorderNotes_.size())) {
+                                deleteSelectedNote();
+                            } else if (!recorderNotes_.empty()) {
+                                recorderNotes_.pop_back();
+                                if (recorderSelectedNote_ >= static_cast<int>(recorderNotes_.size()))
+                                    recorderSelectedNote_ = static_cast<int>(recorderNotes_.size()) - 1;
+                                sound_.playPop();
+                            }
                         } else if (key == '1') {
                             recorderDurationMs_ = 1400;
+                            recorderSelectedNote_ = -1;
                         } else if (key == '2') {
                             recorderDurationMs_ = 1000;
+                            recorderSelectedNote_ = -1;
                         } else if (key == '3') {
                             recorderDurationMs_ = 700;
+                            recorderSelectedNote_ = -1;
                         } else if (key == '+' || key == '=') {
                             recorderDurationMs_ = std::min(kRecorderMaxDurationMs, recorderDurationMs_ + 100);
+                            recorderSelectedNote_ = -1;
                         } else if (key == '-') {
                             recorderDurationMs_ = std::max(100, recorderDurationMs_ - 100);
+                            recorderSelectedNote_ = -1;
                         }
                     }
                     break;
