@@ -105,6 +105,7 @@ private:
     struct MenuItem { std::string text; std::string hint; };
     std::vector<MenuItem> mainMenuItems_;
     int mainMenuSelected_ = 0;
+    cv::Mat titleDiscImg_;
 
     // Seletor de fases
     std::vector<StageInfo> stages_;
@@ -343,6 +344,57 @@ private:
         cv::Size ts = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, scale, thickness, &baseline);
         cv::Point org(x + (w - ts.width) / 2, y + ts.height / 2);
         cv::putText(frame, text, org, cv::FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv::LINE_AA);
+    }
+
+    void drawOverlayImage(cv::Mat& frame, const cv::Mat& img, int x, int y) const {
+        if (img.empty() || frame.empty()) return;
+
+        // Clipping seguro: intersecciona o retangulo da imagem com os limites do frame.
+        int x0 = std::max(0, x);
+        int y0 = std::max(0, y);
+        int x1 = std::min(frame.cols, x + img.cols);
+        int y1 = std::min(frame.rows, y + img.rows);
+        if (x0 >= x1 || y0 >= y1) return;  // fora da tela
+
+        int roiX = x0 - x;   // deslocamento dentro da imagem de origem
+        int roiY = y0 - y;
+
+        cv::Mat imgRoi = img(cv::Rect(roiX, roiY, x1 - x0, y1 - y0));
+        cv::Mat frameRoi = frame(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+
+        int ch = img.channels();
+        if (ch == 4) {
+            // Alpha blending BGRA sobre BGR.
+            std::vector<cv::Mat> channels(4);
+            cv::split(imgRoi, channels);
+            cv::Mat bgraBgr[3] = {channels[0], channels[1], channels[2]};
+            cv::Mat bgr;
+            cv::merge(bgraBgr, 3, bgr);
+
+            cv::Mat alpha;
+            channels[3].convertTo(alpha, CV_32F, 1.0 / 255.0);
+
+            // Expande alpha (1 canal) para 3 canais para casar com o BGR no multiply.
+            cv::Mat alpha3;
+            cv::merge(std::vector<cv::Mat>{alpha, alpha, alpha}, alpha3);
+            cv::Mat alphaInv3 = cv::Scalar(1.0) - alpha3;
+
+            cv::Mat bgrFloat, frameFloat;
+            bgr.convertTo(bgrFloat, CV_32F);
+            frameRoi.convertTo(frameFloat, CV_32F);
+
+            cv::Mat blended;
+            cv::multiply(bgrFloat, alpha3, blended);
+            cv::multiply(frameFloat, alphaInv3, frameFloat);
+            cv::add(blended, frameFloat, blended);
+            blended.convertTo(frameRoi, frameRoi.type());
+        } else if (ch == 3) {
+            imgRoi.copyTo(frameRoi);
+        } else if (ch == 1) {
+            cv::Mat bgr;
+            cv::cvtColor(imgRoi, bgr, cv::COLOR_GRAY2BGR);
+            bgr.copyTo(frameRoi);
+        }
     }
 
     void drawMenuButton(cv::Mat& frame, const cv::Rect& rect, const std::string& text, bool active) const {
@@ -1212,6 +1264,51 @@ public:
         loadStages();
         tracker_.loadConfig("tracker_config.txt");
         loadSettings();
+
+        // Carrega disco.png (diretorio atual, depois pai) preservando canal alfa.
+        std::error_code ec;
+        fs::path current = fs::current_path(ec);
+        fs::path discPath;
+        if (!ec) {
+            fs::path candidate = current / "disco.png";
+            if (fs::exists(candidate, ec) && !ec) {
+                discPath = candidate;
+            } else {
+                fs::path parentCandidate = current.parent_path() / "disco.png";
+                if (fs::exists(parentCandidate, ec) && !ec) {
+                    discPath = parentCandidate;
+                }
+            }
+        }
+        if (!discPath.empty()) {
+            titleDiscImg_ = cv::imread(discPath.string(), cv::IMREAD_UNCHANGED);
+            if (titleDiscImg_.empty()) {
+                std::cerr << "[Aviso] Nao foi possivel carregar a imagem 'disco.png' em "
+                          << discPath << " (menu sem icone)." << std::endl;
+            } else if (titleDiscImg_.depth() == CV_16U) {
+                titleDiscImg_.convertTo(titleDiscImg_, CV_8U, 1.0 / 256.0);
+            } else {
+                // Garante 3 ou 4 canais (BGR ou BGRA) para o desenho com alpha blending.
+                int ch = titleDiscImg_.channels();
+                if (ch != 3 && ch != 4 && ch != 1) {
+                    cv::cvtColor(titleDiscImg_, titleDiscImg_, cv::COLOR_BGRA2BGR);
+                }
+            }
+
+            if (!titleDiscImg_.empty()) {
+                // Redimensiona proporcionalmente para acompanhar a altura do titulo "OsuCV".
+                int baseline = 0;
+                cv::Size textSize = cv::getTextSize("OsuCV", cv::FONT_HERSHEY_SIMPLEX, 2.3, 5, &baseline);
+                int targetH = static_cast<int>(std::lround(1.45 * textSize.height));
+                double scale = static_cast<double>(targetH) / titleDiscImg_.rows;
+                if (scale > 0.0 && scale != 1.0) {
+                    cv::resize(titleDiscImg_, titleDiscImg_, cv::Size(), scale, scale, cv::INTER_AREA);
+                }
+            }
+        } else {
+            std::cerr << "[Aviso] Arquivo 'disco.png' nao encontrado no diretorio atual nem no pai."
+                      << " Menu sem icone de disco." << std::endl;
+        }
     }
 
     ~RhythmGame() {
@@ -1512,8 +1609,33 @@ public:
 
     void renderMainMenu(cv::Mat& frame) {
         dimBackground(frame, 0.50);
-        drawCenteredText(frame, "OsuCV", 85, 2.3, cv::Scalar(255, 255, 255), 5);
-        drawCenteredText(frame, "OsuCV", 85, 2.3, cv::Scalar(20, 20, 25), 2);
+
+        if (!titleDiscImg_.empty()) {
+            // Desenha o conjunto [titulo "OsuCV" + espaco + disco.png] centralizado horizontalmente em y = 85.
+            int baseline = 0;
+            cv::Size textSize = cv::getTextSize("OsuCV", cv::FONT_HERSHEY_SIMPLEX, 2.3, 5, &baseline);
+            int textW = textSize.width;
+            int textH = textSize.height;
+            const int spacing = 18;
+            int totalW = textW + spacing + titleDiscImg_.cols;
+            int startX = (frame.cols - totalW) / 2;
+
+            // Texto com contorno duplo (mesmo efeito de drawCenteredText original).
+            cv::Point textOrg(startX, 85 + textH / 2);
+            cv::putText(frame, "OsuCV", textOrg, cv::FONT_HERSHEY_SIMPLEX, 2.3,
+                        cv::Scalar(255, 255, 255), 5, cv::LINE_AA);
+            cv::putText(frame, "OsuCV", textOrg, cv::FONT_HERSHEY_SIMPLEX, 2.3,
+                        cv::Scalar(20, 20, 25), 2, cv::LINE_AA);
+
+            // Disco alinhado verticalmente ao centro do texto.
+            int discX = startX + textW + spacing;
+            int discY = 85 - titleDiscImg_.rows / 2;
+            drawOverlayImage(frame, titleDiscImg_, discX, discY);
+        } else {
+            // Comportamento original sem a imagem.
+            drawCenteredText(frame, "OsuCV", 85, 2.3, cv::Scalar(255, 255, 255), 5);
+            drawCenteredText(frame, "OsuCV", 85, 2.3, cv::Scalar(20, 20, 25), 2);
+        }
 
         if (tracker_.isDetected()) {
             cv::putText(frame, "Objeto vermelho detectado", cv::Point(25, 38),

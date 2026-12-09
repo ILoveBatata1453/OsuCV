@@ -1,27 +1,27 @@
 # OsuCV RedTracker calibration config
 useSingleHueRange = 0
-hLowMax = 9
-hHighMin = 172
-hSingleMin = 10
-hSingleMax = 30
-sMin = 136
-vMin = 121
-minArea = 800
+hLowMax = 10
+hHighMin = 170
+hSingleMin = 168
+hSingleMax = 180
+sMin = 109
+vMin = 126
+minArea = 180
 
 # Rastreamento (movimento rapido)
 blurK = 3
-sSlack = 40
-vSlack = 30
-coreMin = 0.3
+sSlack = 25
+vSlack = 25
+coreMin = 0.15
 openIter = 1
 closeIter = 2
-roiBase = 90
-roiLookahead = 0.1
-gate = 160
-fullGate = 320
-alpha = 0.7
-beta = 0.25
-maxCoast = 5
-coastDamping = 0.85
-tipFadeSpeed = 700
+roiBase = 140
+roiLookahead = 0.15
+gate = 280
+fullGate = 520
+alpha = 0.78
+beta = 0.15
+maxCoast = 3
+coastDamping = 0.75
+tipFadeSpeed = 500
 maxSpeed = 4000
