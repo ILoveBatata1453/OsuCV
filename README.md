@@ -2,6 +2,10 @@
 
 Jogo de ritmo inspirado em *osu!* feito em C++ (OpenCV + miniaudio) com rastreamento de objeto vermelho via webcam.
 
+Feito pelos alunos da UFPB, Caio César, Gabriel Neri e Luiz Alberto sob a supervisão do professor Derzu Omaia
+
+Há uso de IA generativa em algum nível
+
 ## Requisitos
 
 * Compilador **C++17** (`g++` ou `MSVC`)
@@ -14,7 +18,7 @@ Jogo de ritmo inspirado em *osu!* feito em C++ (OpenCV + miniaudio) com rastream
 
 ## Compilar e Executar
 
-### 🪟 Windows (método recomendado: `compile.bat`)
+### Windows (método recomendado: `compile.bat`)
 
 O repositório inclui um script `compile.bat` que detecta automaticamente o OpenCV via `pkg-config`, compila `miniaudio.cpp` (apenas na primeira vez) e gera o executável:
 
@@ -29,7 +33,7 @@ Isso gera `osucv.exe` na mesma pasta. Execute com:
 ./osucv.exe
 ```
 
-### 🪟 Windows (método alternativo: linha de comando direta)
+### Windows (método alternativo: linha de comando direta)
 
 No terminal **MSYS2 MINGW64**, instale as dependências:
 
@@ -78,7 +82,7 @@ g++ -std=c++17 -O2 -I. main.cpp Sound.cpp miniaudio.o -o osucv $(pkg-config --cf
 
 ---
 
-## 🎮 Máquina de Estados e Navegação
+## Máquina de Estados e Navegação
 
 O jogo agora possui uma máquina de estados completa com os seguintes estados:
 
@@ -139,7 +143,7 @@ O jogo agora possui uma máquina de estados completa com os seguintes estados:
 | `S` | Salvar beatmap.csv |
 | `ESC` | Cancelar e voltar ao seletor |
 
-### 🔊 Áudio
+### Áudio
 
 
 * **Música de fundo (`background.mp3`):** toca em loop nos menus e no tutorial. Opcional.
@@ -148,7 +152,7 @@ O jogo agora possui uma máquina de estados completa com os seguintes estados:
 
 ---
 
-## 📁 Adicionar Novas Fases (songs/)
+### Adicionar Novas Fases (songs/)
 
 Para adicionar uma nova fase, crie uma subpasta dentro de `songs/` com os seguintes arquivos:
 
@@ -188,7 +192,7 @@ tempo_ms,x,y,duracao_ms
 
 ---
 
-## 🎯 Criar Beatmaps
+## Criar Beatmaps
 
 ### Opção 1: Gravador integrado com mouse
 
@@ -210,7 +214,7 @@ tempo_ms,x,y,duracao_ms
 
 ---
 
-## 🏆 Pontuação, Combo e Rank
+## Pontuação, Combo e Rank
 
 * **Acerto:** `combo++`, pontos = `std::lround(100.0 * (1.0 + (combo / 50.0)))`
 * **Erro:** `-25 pontos`, combo zerado
@@ -226,7 +230,7 @@ Os recordes são salvos em `scores.csv` no formato `stage_id,best_score,best_ran
 
 ---
 
-## 📚 Modo Tutorial
+## Modo Tutorial
 
 O tutorial usa alvos em posições aleatórias com `background.mp3` em loop infinito. A velocidade progride com base nos acertos:
 
@@ -238,7 +242,7 @@ A velocidade atual é exibida no HUD.
 
 ---
 
-### 📁 Estrutura do Projeto
+### Estrutura do Projeto
 
 ```
 OsuCV/
